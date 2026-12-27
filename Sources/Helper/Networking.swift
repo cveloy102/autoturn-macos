@@ -185,7 +185,11 @@ final class TrafficGuard: TrafficProtection {
             throw error
         }
         if let tunnel = tunnel, tunnel.range(of: "^utun[0-9]+$", options: .regularExpression) == nil { throw AppError.message("Некорректный интерфейс") }
-        var rules = "pass out quick on lo0 all\n"
+        // Local IPC must work in both directions while the kill switch is active.
+        // On Darwin, stateful pass defaults to SYN-only matching and loopback
+        // packets traverse both directions; do not rely on floating TCP state.
+        // Keep this stateless exception on lo0 only (never skip PF globally).
+        var rules = "pass quick on lo0 all no state\n"
         if routing.mode == .rules, let core = coreInterface { rules += "pass out quick on \(core) all\n" }
         if let tunnel = tunnel { rules += "pass out quick on \(tunnel) all\n" }
         if let profile = profile, let ip = profile.resolvedIP {

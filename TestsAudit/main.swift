@@ -321,6 +321,48 @@ do {
     check(loads == 6 && kills4 == 6 && kills6 == 6,"Verified identical rule application still avoids global purge")
 }
 
+// PF policy regression: local TCP must not depend on floating state tracking
+// and SYN-only matching (Darwin PF default), and the stateless pass must never
+// match a physical interface, tunnel, or blanket Internet egress.
+do {
+    var loaded = ""
+    let pf = TrafficGuard { args,input in
+        if args == ["-sr"] { return "anchor \"com.apple/*\"" }
+        if args == ["-E"] { return "Token : 42" }
+        if args == ["-a",TrafficGuard.anchor,"-f","-"] { loaded = input ?? "" }
+        return ""
+    }
+    let local = "pass quick on lo0 all no state"
+    let dnsBlock = "block drop out quick proto { tcp udp } to any port { 53 853 }"
+    let required = [
+        "pass out quick inet proto udp from any port 68 to any port 67",
+        "pass out quick inet6 proto udp from any port 546 to any port 547",
+        "pass out quick inet6 proto icmp6 icmp6-type { routersol, neighbrsol, neighbradv }",
+        "block drop out quick all"
+    ]
+    func lines() -> [String] { loaded.split(separator:"\n").map(String.init) }
+    try pf.apply(tunnel:nil,profile:nil)
+    check(lines() == [local,dnsBlock] + required,"Bootstrap PF policy opens only stateless lo0 in both directions and keeps every other guard rule")
+    var resolvedProfile = profile; resolvedProfile.resolvedIP = "198.51.100.10"
+    let vpnEndpoint = "pass out quick inet proto udp to 198.51.100.10 port 51820 keep state"
+    try pf.apply(tunnel:"utun88",profile:resolvedProfile)
+    check(lines() == [local,"pass out quick on utun88 all",vpnEndpoint,dnsBlock] + required,
+          "Full VPN keeps physical DNS/default drop and endpoint/tunnel exceptions; no stateless non-lo0 pass")
+    let uplink = PhysicalNetwork(interface:"en0",gateway:"192.168.1.1",service:"test")
+    try pf.configureEndpointDNS(["192.0.2.53"],physical:uplink)
+    try pf.apply(tunnel:nil,profile:nil)
+    check(lines() == [local,"pass out quick on en0 inet proto { tcp udp } to 192.0.2.53 port 443 user root keep state",dnsBlock] + required,
+          "Local pass does not broaden the physical endpoint-resolution exception")
+    try pf.configureEndpointDNS([],physical:uplink)
+    var routing = RoutingSettings(); routing.mode = .rules
+    try pf.configureRouting(routing,physical:uplink)
+    try pf.setRoutingInterface("utun99")
+    try pf.apply(tunnel:"utun88",profile:resolvedProfile)
+    check(lines() == [local,"pass out quick on utun99 all","pass out quick on utun88 all",vpnEndpoint,dnsBlock,
+                      "pass out quick on en0 proto { tcp udp } user root keep state"] + required,
+          "Selective routing keeps root-only egress and DNS blocks; local exception never matches en0 or utun")
+}
+
 print("Audit: \(checks) checks, \(failures) failures. No system network or Keychain changes.")
 if failures > 0 { exit(1) }
 
