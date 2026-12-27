@@ -254,10 +254,39 @@ for minimumOS in ["13.-1", "13.+1", "13.0.-1", "13..0"] {
     var release = manifest; release.minimumOS = minimumOS
     do { _ = try Updater.validateMetadata(sign(release),publicKey:signingKey.publicKey.rawRepresentation,installedBuild:1); fatalError("Invalid OS component accepted") } catch { passed += 1 }
 }
+// Trust-root rotation (public data only). Verify the historical envelope was
+// actually signed by the old root, then ensure the current root rejects it;
+// existing synthetic signer tests above still cover positive metadata/archive
+// verification and tamper rejection. The exact new production envelope is
+// separately verified by verify-release.py before any publication.
+let trustRoot = URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent()
+let updatePublicText = try String(contentsOf:trustRoot.appendingPathComponent("Resources/update-public-key.txt"),encoding:.utf8).trimmingCharacters(in:.whitespacesAndNewlines)
+guard let updatePublic = Data(base64Encoded:updatePublicText), updatePublic.count == 32 else { fatalError("Invalid update trust root") }
+expect(SHA256.hash(data:updatePublic).map { String(format:"%02x",$0) }.joined() == "b8c94c3069fb4f8fd884e5a279fee3bde9dfb4af6af772823f028883852b1eb2","Unexpected 1.0.9 update trust root")
+let previousUpdatePublic = Data(base64Encoded:"HiV0bBf3m5S9lCCMjrm4lxTdfT/KtBu5H5E8gyq+cvE=")!
+expect(updatePublic != previousUpdatePublic,"Old update key was not replaced")
+let historicalRelease = try Data(contentsOf:trustRoot.appendingPathComponent("releases/1.0.7/macos-update.json"))
+let historicalAccepted = try Updater.validateMetadata(historicalRelease,publicKey:previousUpdatePublic,installedBuild:0)
+expect(historicalAccepted?.version == "1.0.7" && historicalAccepted?.build == 113,"Historical release fixture is not authentic under the old trust root")
+do {
+    _ = try Updater.validateMetadata(historicalRelease,publicKey:updatePublic,installedBuild:0)
+    fatalError("Historical update signed by the old root accepted after trust rotation")
+} catch { passed += 1 }
+
+do {
+    _ = try Updater.validateMetadata(validEnvelope,publicKey:updatePublic,installedBuild:1)
+    fatalError("Untrusted fixture signer accepted by the current production root")
+} catch { passed += 1 }
+do {
+    try Updater.validateArchive(archiveData,release:archiveRelease,publicKey:updatePublic)
+    fatalError("Archive signed by an unrelated fixture trusted by the current production root")
+} catch { passed += 1 }
+
 // A correctly signed bundle must include a universal routing engine too.
 if let path = ProcessInfo.processInfo.environment["AT_TEST_BUNDLE"] {
     let app = URL(fileURLWithPath:path)
     let bundle = Bundle(url:app)!
+    expect(bundle.object(forInfoDictionaryKey:"ATUpdatePublicKey") as? String == updatePublicText,"Built app has a different update root from source/CI verifier")
     var release = manifest
     release.version = bundle.object(forInfoDictionaryKey:"CFBundleShortVersionString") as! String
     release.build = Int(bundle.object(forInfoDictionaryKey:"CFBundleVersion") as! String)!
