@@ -68,7 +68,7 @@ AutoTurn живёт в верхнем меню macOS. Задайте домаш�
 
 ## Документация и обратная связь
 
-[Использование и FAQ](docs/usage.md) · [Сборка и выпуск](DEVELOPMENT.md) · [Проверки перед 1.0](AUDIT-2026-10-12.md) · [Сообщить об ошибке](https://github.com/cveloy102/autoturn-macos/issues/new)
+[Использование и FAQ](docs/usage.md) · [Сборка и выпуск](DEVELOPMENT.md) · [Что проверено и как повторить](docs/qa.md) · [Проверки перед 1.0](AUDIT-2026-10-12.md) · [Сообщить об ошибке](https://github.com/cveloy102/autoturn-macos/issues/new)
 
 При описании ошибки укажите версию macOS, архитектуру, версию AutoTurn, режим и шаги воспроизведения. Не прикладывайте приватные ключи и полный VPN-профиль.
 

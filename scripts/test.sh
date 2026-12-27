@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT" # Fixture resources/outputs are resolved relative to the project.
 mkdir -p "$ROOT/.build"
 if [ -x /Library/Developer/CommandLineTools/usr/bin/swiftc ]; then
  SWIFTC=/Library/Developer/CommandLineTools/usr/bin/swiftc
@@ -30,3 +31,5 @@ sh -n "$ROOT/Resources/install-service.sh"
 
 "$SWIFTC" -sdk "$SDK" "$ROOT"/Sources/Shared/*.swift "$ROOT/Sources/App/RoutingDatabase.swift" "$ROOT/TestsRoutingDatabase/main.swift" -o "$ROOT/.build/routing-database-tests"
 "$ROOT/.build/routing-database-tests"
+
+/bin/bash "$ROOT/scripts/test-diagnostics.sh"

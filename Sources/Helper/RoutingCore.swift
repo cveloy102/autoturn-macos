@@ -6,11 +6,17 @@ final class RoutingCoreManager: DomainRouting {
     let protection: TrafficProtection, directory: String, executable: String
     var settings = RoutingSettings(), physical = PhysicalNetwork()
     var process: Process?, tunnelName: String?, dnsServers: [String] = []
-    var coreInterface: String?, fingerprint = ""
-    init(protection: TrafficProtection, directory: String = support) { self.protection = protection; self.directory = directory; executable = directory + "/routing-core" }
-    private let dnsKey = "State:/Network/Service/AutoTurn-Routing/DNS"
-    func recoverJournal() throws { try Tunnel.removeDNSKey(dnsKey) }
-    private func installDNS() throws {
+    private(set) var fingerprint = ""
+    private let installDNS: () throws -> Void, removeDNS: () throws -> Void
+    init(protection: TrafficProtection, directory: String = support,
+         installDNS: @escaping () throws -> Void = RoutingCoreManager.installSystemDNS,
+         removeDNS: @escaping () throws -> Void = { try Tunnel.removeDNSKey(RoutingCoreManager.dnsKey) }) {
+        self.protection = protection; self.directory = directory; executable = directory + "/routing-core"
+        self.installDNS = installDNS; self.removeDNS = removeDNS
+    }
+    private static let dnsKey = "State:/Network/Service/AutoTurn-Routing/DNS"
+    func recoverJournal() throws { try removeDNS() }
+    private static func installSystemDNS() throws {
         guard let store = SCDynamicStoreCreate(nil,"AutoTurnRoutingDNS" as CFString,nil,nil) else { throw AppError.message("DNS маршрутов недоступен") }
         let value: [String:Any] = ["ServerAddresses":["172.29.255.2"],"SupplementalMatchDomains":[""],"SupplementalMatchOrders":[0],"InterfaceName":"utun99"]
         guard SCDynamicStoreSetValue(store,dnsKey as CFString,value as CFDictionary) else { throw AppError.message("Не удалось включить DNS маршрутов") }
@@ -36,19 +42,32 @@ final class RoutingCoreManager: DomainRouting {
         for _ in 0..<50 {
             if !p.isRunning { break }
             if if_nametoindex("utun99") != 0, let route = try? SystemCommand.run("/sbin/route",["-n","get","1.1.1.1"]), route.output.contains("interface: utun99") {
-                coreInterface = "utun99"; self.fingerprint = fingerprint
-                try protection.setRoutingInterface(coreInterface)
-                try installDNS()
+                try finishStartup(fingerprint: fingerprint)
                 return
             }
             Thread.sleep(forTimeInterval:0.1)
         }
         try stopProcess(); throw AppError.message("Не удалось запустить ядро маршрутизации")
     }
+    // A running process is not ready until BOTH the firewall interface and DNS
+    // are installed. Never cache or reuse a partially completed registration.
+    func finishStartup(fingerprint newFingerprint: String) throws {
+        do {
+            try protection.setRoutingInterface("utun99")
+            try installDNS()
+            fingerprint = newFingerprint
+        } catch {
+            let startupError = error
+            do { try stopProcess() }
+            catch { throw AppError.message(startupError.localizedDescription + ". Ошибка очистки: " + error.localizedDescription) }
+            throw startupError
+        }
+    }
     func stop() throws { try stopProcess(); settings = RoutingSettings() }
     private func stopProcess() throws {
+        fingerprint = ""
         var dnsError: Error?
-        do { try Tunnel.removeDNSKey(dnsKey) } catch { dnsError = error }
+        do { try removeDNS() } catch { dnsError = error }
 
         try protection.setRoutingInterface(nil)
         if let p = process, p.isRunning {
@@ -58,7 +77,7 @@ final class RoutingCoreManager: DomainRouting {
             let end = ContinuousTime.now() + 1; while p.isRunning && ContinuousTime.now() < end { Thread.sleep(forTimeInterval:0.025) }
             guard !p.isRunning else { throw AppError.message("Ядро маршрутов не остановилось") }
         }
-        process = nil; coreInterface = nil; fingerprint = ""
+        process = nil
         if let error = dnsError { throw error }
     }
 }

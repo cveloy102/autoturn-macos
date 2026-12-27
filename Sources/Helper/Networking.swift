@@ -150,6 +150,8 @@ enum EndpointResolver {
 final class TrafficGuard: TrafficProtection {
     static let anchor = "com.apple/autoturn"
     private(set) var token: String?
+    private let pf: ([String], String?) throws -> String
+    init(pf: @escaping ([String], String?) throws -> String = { try SystemCommand.checked("/sbin/pfctl", $0, input: $1) }) { self.pf = pf }
     private var lastRules = ""
     private let lock = NSRecursiveLock()
     private var routing = RoutingSettings(), physical = PhysicalNetwork()
@@ -159,7 +161,7 @@ final class TrafficGuard: TrafficProtection {
         lock.lock(); defer { lock.unlock() }
         guard servers.allSatisfy({ Profile.isIP($0) && !$0.contains(":") && !Profile.isRoutingFakeIP($0) }),
               servers.isEmpty || physical.interface?.range(of:"^(en|bridge|eth)[0-9]+$",options:.regularExpression) != nil else { throw AppError.message("Некорректный DNS VPN-сервера") }
-        endpointDNS = servers; endpointDNSInterface = servers.isEmpty ? nil : physical.interface
+        endpointDNS = Set(servers).sorted(); endpointDNSInterface = servers.isEmpty ? nil : physical.interface
     }
     func configureRouting(_ settings: RoutingSettings, physical: PhysicalNetwork) throws { lock.lock(); defer { lock.unlock() }; routing = settings; self.physical = physical }
     func setRoutingInterface(_ interface: String?) throws {
@@ -169,11 +171,19 @@ final class TrafficGuard: TrafficProtection {
     }
     func setDirectAddresses(_ addresses: Set<String>) throws {}
     var active = false
-    func restoreToken(_ value: String?) { if let value = value, UInt64(value) != nil, let result = try? SystemCommand.run("/sbin/pfctl", ["-s", "info"]), result.output.contains("Status: Enabled") { token = value } }
+    func restoreToken(_ value: String?) { if let value = value, UInt64(value) != nil, let result = try? pf(["-s", "info"], nil), result.contains("Status: Enabled") { token = value } }
     func apply(tunnel: String?, profile: Profile?) throws {
         lock.lock(); defer { lock.unlock() }
-        let root = try SystemCommand.checked("/sbin/pfctl", ["-sr"])
-        guard root.contains("anchor \"com.apple/*\"") else { throw AppError.message("В PF нет системного якоря com.apple/*. Автоматически менять правила не будем.") }
+        // The root anchor must be reachable even on cached/idempotent apply.
+        // On absence or unreadability, protection is unconfirmed: invalidate
+        // the cached rule state, but never disable PF or release its token.
+        do {
+            let root = try pf(["-sr"], nil)
+            guard root.contains("anchor \"com.apple/*\"") else { throw AppError.message("В PF нет системного якоря com.apple/*. Автоматически менять правила не будем.") }
+        } catch {
+            active = false; lastRules = ""
+            throw error
+        }
         if let tunnel = tunnel, tunnel.range(of: "^utun[0-9]+$", options: .regularExpression) == nil { throw AppError.message("Некорректный интерфейс") }
         var rules = "pass out quick on lo0 all\n"
         if routing.mode == .rules, let core = coreInterface { rules += "pass out quick on \(core) all\n" }
@@ -193,23 +203,29 @@ final class TrafficGuard: TrafficProtection {
         }
         rules += "pass out quick inet proto udp from any port 68 to any port 67\npass out quick inet6 proto udp from any port 546 to any port 547\npass out quick inet6 proto icmp6 icmp6-type { routersol, neighbrsol, neighbradv }\nblock drop out quick all\n"
         if rules != lastRules || !active {
-            _ = try SystemCommand.checked("/sbin/pfctl", ["-a", Self.anchor, "-f", "-"], input: rules)
+            // A failed load or partial state purge must invalidate the cache:
+            // a later transition back to the old rules is not a no-op.
+            lastRules = ""; active = false
+            _ = try pf(["-a", Self.anchor, "-f", "-"], rules)
             if token == nil {
-                let result = try SystemCommand.checked("/sbin/pfctl", ["-E"])
+                let result = try pf(["-E"], nil)
                 guard let line = result.components(separatedBy: .newlines).first(where: { $0.contains("Token :") }), let value = line.split(separator: ":").last?.trimmingCharacters(in: .whitespaces), UInt64(value) != nil else { throw AppError.message("Не удалось получить ссылку на PF") }
                 token = value
             }
-            // Established direct flows must not bypass new fail-closed rules.
-            _ = try SystemCommand.checked("/sbin/pfctl", ["-k", "0.0.0.0/0"])
-            _ = try SystemCommand.checked("/sbin/pfctl", ["-k", "::/0"])
+            // Darwin pf.conf(5): states pass without evaluating the new rules.
+            // These wildcard kills are global and can interrupt unrelated flows;
+            // limiting the kill to this anchor would miss pre-existing states.
+            _ = try pf(["-k", "0.0.0.0/0"], nil)
+            _ = try pf(["-k", "::/0"], nil)
             lastRules = rules; active = true
         }
     }
     func remove() throws {
         lock.lock(); defer { lock.unlock() }
-        _ = try SystemCommand.checked("/sbin/pfctl", ["-a", Self.anchor, "-F", "rules"])
+        // The command can time out after the kernel already flushed the anchor.
         active = false; lastRules = ""
-        if let token = token { _ = try SystemCommand.checked("/sbin/pfctl", ["-X", token]) }
+        _ = try pf(["-a", Self.anchor, "-F", "rules"], nil)
+        if let token = token { _ = try pf(["-X", token], nil) }
         token = nil
     }
 }
@@ -226,12 +242,13 @@ final class Tunnel: ManagedTunnel {
     private let journal: String
     private let command: (String, [String]) throws -> CommandResult
     private let removeDNS: (String) throws -> Void
-    init(journal: String = "/Library/Application Support/AutoTurn/network-journal.json", command: @escaping (String, [String]) throws -> CommandResult = { try SystemCommand.run($0,$1) }, removeDNS: @escaping (String) throws -> Void = Tunnel.removeDNSKey) {
-        self.journal = journal; self.command = command; self.removeDNS = removeDNS
+    private let writeJournal: (Journal, String) throws -> Void
+    init(journal: String = "/Library/Application Support/AutoTurn/network-journal.json", command: @escaping (String, [String]) throws -> CommandResult = { try SystemCommand.run($0,$1) }, removeDNS: @escaping (String) throws -> Void = Tunnel.removeDNSKey, writeJournal: @escaping (Journal, String) throws -> Void = Tunnel.persist) {
+        self.journal = journal; self.command = command; self.removeDNS = removeDNS; self.writeJournal = writeJournal
     }
     static func removeDNSKey(_ key: String) throws {
         guard let store = SCDynamicStoreCreate(nil,"AutoTurnDNS" as CFString,nil,nil) else { throw AppError.message("DNS недоступен для очистки") }
-        if SCDynamicStoreCopyValue(store,key as CFString) != nil && !SCDynamicStoreRemoveValue(store,key as CFString) { throw AppError.message("Не удалось убрать DNS AutoTurn") }
+        if !SCDynamicStoreRemoveValue(store,key as CFString) && SCError() != kSCStatusNoKey { throw AppError.message("Не удалось убрать DNS AutoTurn") }
     }
     private func deleteRoute(_ args: [String]) throws {
         let result = try command("/sbin/route",["-n","delete"] + args)
@@ -239,30 +256,126 @@ final class Tunnel: ManagedTunnel {
         // that successful cleanup must work; other failures retain the journal.
         guard result.code == 0 || result.output.contains("not in table") || result.output.contains("No such process") else { throw AppError.message("Не удалось удалить маршрут AutoTurn") }
     }
-    struct Journal: Codable { var endpoint: String?; var gateway: String?; var dnsKey: String? }
-    private func saveJournal() { if let data = try? JSONEncoder().encode(Journal(endpoint:endpointRoute?.0,gateway:endpointRoute?.1,dnsKey:dnsService)) { try? data.write(to:URL(fileURLWithPath:journal),options:.atomic); chmod(journal,0o600) } }
+    // A non-pending entry (including v1 journals) is written only after route
+    // add succeeded. A pending entry is intent, NOT evidence of ownership.
+    struct Journal: Codable {
+        struct Intent: Codable { var endpoint: String; var gateway: String }
+        var endpoint: String?
+        var gateway: String?
+        var dnsKey: String?
+        // Older helpers ignore this field and cannot mistake intent for ownership.
+        var pending: Intent? = nil
+    }
+    static func persist(_ entry: Journal, _ path: String) throws {
+        // Stage a private, synchronized file next to the destination before rename.
+        let temp = path + "." + UUID().uuidString + ".tmp"
+        let fd = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw AppError.message("Не удалось создать журнал восстановления сети") }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close(); unlink(temp) }
+        do {
+            try file.write(contentsOf: JSONEncoder().encode(entry)); try file.synchronize()
+            try file.close()
+            guard rename(temp, path) == 0 else { throw AppError.message("Не удалось заменить журнал восстановления сети") }
+        } catch { throw AppError.message("Не удалось сохранить журнал восстановления сети: " + error.localizedDescription) }
+    }
+    private var currentJournal: Journal { Journal(endpoint:endpointRoute?.0,gateway:endpointRoute?.1,dnsKey:dnsService) }
+    private func readJournal() throws -> Journal? {
+        let data: Data
+        do { data = try Data(contentsOf:URL(fileURLWithPath:journal)) }
+        catch let e as NSError where e.domain == NSCocoaErrorDomain && e.code == NSFileReadNoSuchFileError { return nil }
+        return try JSONDecoder().decode(Journal.self,from:data)
+    }
+    private func discardJournal() throws {
+        do { try FileManager.default.removeItem(atPath:journal) }
+        catch let e as NSError where e.domain == NSCocoaErrorDomain && e.code == NSFileNoSuchFileError { return }
+    }
+    // A default/network route, or a peer's route with a different gateway,
+    // is not the host route we installed. Never delete on malformed output.
+    private func matchesEndpoint(_ ip: String, _ gateway: String) throws -> Bool {
+        let r = try command("/sbin/route",["-n","get",ip])
+        if r.code != 0 && (r.output.contains("not in table") || r.output.contains("No such process")) { return false }
+        let fields = r.output.components(separatedBy:.newlines).compactMap { line -> (String,String)? in
+            let parts = line.split(separator:":",maxSplits:1)
+            guard parts.count == 2 else { return nil }
+            return (parts[0].trimmingCharacters(in:.whitespaces),parts[1].trimmingCharacters(in:.whitespaces))
+        }
+        let values = Dictionary(fields,uniquingKeysWith:{ a,_ in a })
+        guard r.code == 0, let destination = values["destination"], let raw = values["flags"],
+              raw.hasPrefix("<"),raw.hasSuffix(">") else { throw AppError.message("Не удалось проверить сохранённый маршрут; он оставлен без изменений") }
+        let flags = Set(raw.dropFirst().dropLast().split(separator:","))
+        guard destination == ip, flags.isSuperset(of:["HOST","GATEWAY","STATIC"]) else { return false }
+        guard let actualGateway = values["gateway"], Profile.isIP(actualGateway) else {
+            throw AppError.message("Не удалось проверить шлюз маршрута; журнал сохранён")
+        }
+        // A scoped lookup can mask a parallel, unscoped host route. Do not
+        // discard recovery metadata or delete either route on ambiguous evidence.
+        guard !flags.contains("IFSCOPE") else { throw AppError.message("Найден маршрут с привязкой к интерфейсу. Принадлежность маршрута AutoTurn не подтверждена; журнал сохранён.") }
+        return actualGateway == gateway
+    }
+    private func removeEndpoint(_ ip: String, _ gateway: String, pending: Bool = false) throws {
+        guard try matchesEndpoint(ip,gateway) else { return }
+        guard !pending else { throw AppError.message("После прерывания осталось неподтверждённое добавление маршрута " + ip + " через " + gateway + ". Маршрут не удалён: проверьте его принадлежность.") }
+        try deleteRoute(["-host",ip,gateway])
+    }
+    // Keep an ambiguous crash recoverable without ever claiming an existing
+    // user route on EEXIST. Never replace an uncleared journal.
+    func installEndpoint(_ ip: String, gateway: String) throws {
+        guard Profile.isIP(ip),!ip.contains(":"),!Profile.isRoutingFakeIP(ip),Profile.isIP(gateway),!gateway.contains(":"),
+              try readJournal() == nil, endpointRoute == nil, dnsService == nil else { throw AppError.message("Не удалось начать установку маршрута: проверьте адреса и предыдущий журнал восстановления") }
+        let intent = Journal(endpoint:nil,gateway:nil,dnsKey:nil,pending:.init(endpoint:ip,gateway:gateway))
+        try writeJournal(intent,journal)
+        let added = try command("/sbin/route",["-n","add","-host",ip,gateway])
+        guard added.code == 0 else {
+            // route reported failure; unlike an interrupted command, no claim.
+            try discardJournal()
+            throw AppError.message("Не удалось добавить маршрут VPN-сервера; существующий маршрут не изменён")
+        }
+        endpointRoute = (ip,gateway)
+        do { try writeJournal(currentJournal,journal) }
+        catch let saveError {
+            // Kernel confirmed ownership in this process. If rollback also fails,
+            // keep both in-memory ownership and the disk intent so Stop can retry.
+            do { try removeEndpoint(ip,gateway); endpointRoute = nil; try discardJournal() }
+            catch { throw AppError.message(saveError.localizedDescription + ". Не удалось завершить откат маршрута: " + error.localizedDescription) }
+            throw saveError
+        }
+    }
+    func installDNS(add: (String) throws -> Void) throws {
+        guard endpointRoute != nil, dnsService == nil else { throw AppError.message("Сначала нужен подтверждённый маршрут без активного DNS AutoTurn") }
+        // Per-session synthetic service: never overwrite the real uplink's DNS.
+        let key = "State:/Network/Service/AutoTurn-" + UUID().uuidString + "/DNS"
+        var next = currentJournal; next.dnsKey = key
+        try writeJournal(next,journal)
+        do { try add(key); dnsService = key }
+        catch let addError {
+            // AddValue does not replace an existing value on collision.
+            try writeJournal(currentJournal,journal)
+            throw addError
+        }
+    }
     func recoverJournal() throws { try recoverSavedJournal() }
     private func recoverSavedJournal() throws {
-        guard FileManager.default.fileExists(atPath:journal) else { return }
-        let saved = try JSONDecoder().decode(Journal.self,from:Data(contentsOf:URL(fileURLWithPath:journal)))
-        if let key = saved.dnsKey {
-            guard key.range(of:"^State:/Network/Service/AutoTurn-[A-Za-z0-9-]+/DNS$",options:.regularExpression) != nil else { throw AppError.message("Некорректный журнал DNS AutoTurn") }
-            try removeDNS(key)
-        }
-        if let endpoint = saved.endpoint, let gateway = saved.gateway {
-            guard Profile.isIP(endpoint), Profile.isIP(gateway) else { throw AppError.message("Некорректный журнал маршрутов AutoTurn") }
-            try deleteRoute(["-host",endpoint,gateway])
-        }
-        try FileManager.default.removeItem(atPath:journal)
+        guard let saved = try readJournal() else { return }
+        // Validate ALL metadata before the first OS mutation.
+        let endpoint = saved.endpoint ?? saved.pending?.endpoint
+        let gateway = saved.gateway ?? saved.pending?.gateway
+        guard (saved.endpoint == nil) == (saved.gateway == nil),
+              saved.pending == nil || (saved.endpoint == nil && saved.dnsKey == nil),
+              endpoint.map({ Profile.isIP($0) && !$0.contains(":") && !Profile.isRoutingFakeIP($0) }) ?? true,
+              gateway.map({ Profile.isIP($0) && !$0.contains(":") }) ?? true,
+              saved.dnsKey.map({ $0.range(of:"^State:/Network/Service/AutoTurn-[A-Za-z0-9-]+/DNS\\z",options:.regularExpression) != nil && $0 != "State:/Network/Service/AutoTurn-Routing/DNS" }) ?? true
+        else { throw AppError.message("Некорректный журнал восстановления сети AutoTurn") }
+        if let key = saved.dnsKey { try removeDNS(key) }
+        if let endpoint = endpoint, let gateway = gateway { try removeEndpoint(endpoint,gateway,pending:saved.pending != nil) }
+        try discardJournal()
     }
     var running: Bool { process?.isRunning == true }
     func start(_ profile: Profile, physical: PhysicalNetwork, engine: String) throws {
-        guard let ip = profile.resolvedIP, Profile.isIP(ip), !Profile.isRoutingFakeIP(ip), let gateway = physical.gateway, let primaryService = physical.service else { throw AppError.message("Нет физического маршрута или настоящего IP сервера") }
+        guard let ip = profile.resolvedIP, Profile.isIP(ip), !Profile.isRoutingFakeIP(ip), let gateway = physical.gateway, physical.service != nil else { throw AppError.message("Нет физического маршрута или настоящего IP сервера") }
         // IPv6-only physical uplinks will be supported after on-device validation.
         guard !ip.contains(":") else { throw AppError.message("В первой сборке нужен IPv4 Endpoint; IPv6 трафик в туннеле поддерживается") }
-        _ = try SystemCommand.checked("/sbin/route", ["-n", "add", "-host", ip, gateway])
-        endpointRoute = (ip, gateway)
-        saveJournal()
+        try installEndpoint(ip,gateway:gateway)
         let nameFile = IPC.directory + "/tunnel-name"
         try? FileManager.default.removeItem(atPath: nameFile)
         let p = Process(); p.executableURL = URL(fileURLWithPath: engine); p.arguments = ["-f", "utun"]
@@ -290,14 +403,12 @@ final class Tunnel: ManagedTunnel {
         for route in ["0.0.0.0/1", "128.0.0.0/1"] { _ = try SystemCommand.checked("/sbin/route", ["-n", "add", "-net", route, "-interface", iface]); splitRoutes.append((false, route)) }
         if profile.hasIPv6 { for route in ["::/1", "8000::/1"] { _ = try SystemCommand.checked("/sbin/route", ["-n", "add", "-inet6", route, "-interface", iface]); splitRoutes.append((true, route)) } }
         }
-        guard let store = SCDynamicStoreCreate(nil, "AutoTurnDNS" as CFString, nil, nil) else { throw AppError.message("DNS недоступен") }
-        // A separate supplemental resolver, removed by key; never overwrite user DNS.
-        let key = "State:/Network/Service/AutoTurn-\(primaryService)/DNS" as CFString
-        let dns: [String: Any] = ["ServerAddresses": ["127.0.0.1"], "SupplementalMatchDomains": [""], "SupplementalMatchOrders": [0], "InterfaceName": "lo0"]
         if routingMode == .rules { return }
-        dnsService = key as String
-        saveJournal()
-        guard SCDynamicStoreSetValue(store, key, dns as CFDictionary) else { throw AppError.message("Не удалось установить DNS") }
+        guard let store = SCDynamicStoreCreate(nil, "AutoTurnDNS" as CFString, nil, nil) else { throw AppError.message("DNS недоступен") }
+        let dns: [String: Any] = ["ServerAddresses": ["127.0.0.1"], "SupplementalMatchDomains": [""], "SupplementalMatchOrders": [0], "InterfaceName": "lo0"]
+        try installDNS { key in
+            guard SCDynamicStoreAddValue(store,key as CFString,dns as CFDictionary) else { throw AppError.message("Не удалось добавить DNS AutoTurn") }
+        }
     }
     func stop() throws {
         var errors: [String] = []
@@ -333,13 +444,13 @@ final class Tunnel: ManagedTunnel {
         }
         if process?.isRunning != true { process = nil }
         if let (ip,gateway) = endpointRoute {
-            do { try deleteRoute(["-host",ip,gateway]); endpointRoute = nil } catch { errors.append(error.localizedDescription) }
+            do { try removeEndpoint(ip,gateway); endpointRoute = nil } catch { errors.append(error.localizedDescription) }
         }
         if errors.isEmpty {
             interface = nil; rulesIPv6 = false
-            if FileManager.default.fileExists(atPath:journal) { try FileManager.default.removeItem(atPath:journal) }
+            try discardJournal()
         } else {
-            if endpointRoute != nil || dnsService != nil { saveJournal() }
+            do { try writeJournal(currentJournal,journal) } catch { errors.append(error.localizedDescription) }
             throw AppError.message(errors.joined(separator:". "))
         }
     }

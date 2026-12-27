@@ -34,12 +34,32 @@ DisableCookies=true
 PublicKey=\(key)
 PresharedKey=\(key)
 Endpoint=198.51.100.10:51820
-AllowedIPs=192.168.1.0/24
+AllowedIPs=0.0.0.0/0, ::/0
 PersistentKeepalive=22-30
 """
 let profile = try Profile.parse(config,name:"Primary")
 expect(profile.hasIPv6,"IPv6 address lost")
-expect(profile.peer["allowedips"] == "0.0.0.0/0, ::/0","V1 must enforce full tunnel")
+expect(profile.peer["allowedips"] == "0.0.0.0/0, ::/0","Full dual-stack profile must be preserved")
+let allowed = "AllowedIPs=0.0.0.0/0, ::/0"
+for invalidAllowed in ["192.168.1.0/24", "0.0.0.0/0", "0.0.0.0/0, fd00::/64"] {
+    do {
+        _ = try Profile.parse(config.replacingOccurrences(of:allowed,with:"AllowedIPs=" + invalidAllowed),name:"Synthetic")
+        fatalError("A restricted peer was silently widened")
+    } catch { expect(error.localizedDescription.contains("AllowedIPs"),"Restricted profile did not explain the incompatible AllowedIPs") }
+}
+let ipv4Config = config.replacingOccurrences(of:"Address=10.8.0.2/32, fd00::2/128",with:"Address=10.8.0.2/32").replacingOccurrences(of:allowed,with:"AllowedIPs=0.0.0.0/0")
+let ipv4Profile = try Profile.parse(ipv4Config,name:"IPv4 only")
+expect(ipv4Profile.peer["allowedips"] == "0.0.0.0/0","IPv4-only profile was unnecessarily broadened")
+let ipv4API = try ipv4Profile.uapi(ip:"198.51.100.10")
+expect(!ipv4API.contains("allowed_ip=::/0"),"IPv6 was silently added to the peer configuration")
+let ipv4Roundtrip = try ipv4Profile.validated()
+expect(ipv4Roundtrip == ipv4Profile,"IPv4-only profile changed during helper validation")
+let equivalentFull = try Profile.parse(config.replacingOccurrences(of:allowed,with:"AllowedIPs=0.0.0.0/1,128.0.0.0/1,::/1,8000::/1"),name:"Equivalent defaults")
+expect(equivalentFull.peer["allowedips"] == profile.peer["allowedips"],"Equivalent full coverage was rejected or lost")
+do {
+    _ = try Profile.parse(config.replacingOccurrences(of:"Endpoint=198.51.100.10:51820",with:"Endpoint=[2001:db8::1]:51820"),name:"IPv6 Endpoint")
+    fatalError("Unsupported IPv6 Endpoint was accepted")
+} catch { expect(error.localizedDescription.contains("IPv6") && error.localizedDescription.contains("Endpoint"),"Unsupported IPv6 Endpoint did not explain the limitation") }
 let uapi = try profile.uapi(ip:"198.51.100.10")
 expect(uapi.contains("s3=18\n") && uapi.contains("s4=19\n"),"AWG 3.1 padding lost")
 expect(uapi.contains("h1=100-200\n") && uapi.contains("i5=<r 80>\n"),"AWG 3.1 obfuscation lost")
@@ -77,6 +97,17 @@ expect(!Policy.wantsVPN(mode:.auto,network:home,homes:["Home"]),"Home should use
 expect(Policy.wantsVPN(mode:.auto,network:away,homes:["Home"]),"Away must use VPN")
 expect(Policy.wantsVPN(mode:.auto,network:offline,homes:["Home"]),"Offline must retain protection")
 expect(Policy.wantsVPN(mode:.auto,network:unknown,homes:["Home"]),"Unknown SSID must not be trusted")
+let composed = "Caf\u{00e9}"
+let decomposed = "Cafe\u{0301}"
+expect(composed == decomposed && !Policy.sameSSID(composed,decomposed),"Canonical Unicode equivalence wrongly equated Wi-Fi names")
+let lookalike = NetworkObservation(available:true,interface:"en0",ssid:decomposed,gateway:"192.168.1.1")
+expect(Policy.wantsVPN(mode:.auto,network:lookalike,homes:[composed]),"Different SSID bytes could bypass VPN")
+expect(!Policy.wantsVPN(mode:.auto,network:lookalike,homes:[decomposed]),"Exact trusted SSID was not recognized")
+let literal = NetworkObservation(available:true,interface:"en0",ssid:" Home,Guest ",gateway:"192.168.1.1")
+expect(!Policy.wantsVPN(mode:.auto,network:literal,homes:[" Home,Guest "]),"Literal comma and spaces in SSID were not preserved")
+expect(Policy.wantsVPN(mode:.auto,network:literal,homes:["Home,Guest","Home","Guest"]),"SSID list normalized a different name into home trust")
+let legacyStatus = try JSONDecoder().decode(ServiceStatus.self,from:Data("{\"phase\":\"setup\",\"mode\":\"auto\",\"network\":\"unknown\",\"message\":\"setup\",\"guardActive\":false,\"events\":[]}".utf8))
+expect(legacyStatus.routingMode == nil && legacyStatus.guardPersistenceError == nil,"Absent new status fields were not backward compatible")
 expect(Policy.wantsVPN(mode:.on,network:home,homes:["Home"]),"Manual on lost")
 expect(!Policy.wantsVPN(mode:.off,network:away,homes:["Home"]),"Explicit off lost")
 expect(Policy.next(index:0,count:1) == 0,"One profile must retry itself")

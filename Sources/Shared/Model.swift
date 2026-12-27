@@ -69,14 +69,24 @@ struct Profile: Codable, Equatable {
         if host.hasPrefix("[") && host.hasSuffix("]") {
             host.removeFirst(); host.removeLast()
             guard host.contains(":"), isIP(host) else { throw AppError.message("Некорректный IPv6 адрес сервера") }
+            throw AppError.message("IPv6-адрес VPN-сервера (Endpoint) пока не поддерживается. Укажите IPv4 или имя сервера с IPv4-адресом.")
         } else {
             guard !host.contains(":"), validEndpointHost(host) else { throw AppError.message("Некорректный адрес сервера") }
         }
         guard !Profile.isRoutingFakeIP(host) else { throw AppError.message("Endpoint использует служебную сеть AutoTurn вместо адреса VPN-сервера") }
         let allowed = list(peer.removeValue(forKey: "allowedips") ?? "")
         guard !allowed.isEmpty, allowed.allSatisfy(validCIDR) else { throw AppError.message("Некорректный AllowedIPs") }
-        // V1 deliberately routes all traffic; IPv6 is blocked when no IPv6 tunnel address exists.
-        peer["allowedips"] = "0.0.0.0/0, ::/0"
+        // AutoTurn requires a full-tunnel peer; selection is made by AutoTurn's
+        // routing rules, not by broadening a restricted peer behind the user's
+        // back. IPv4-only profiles remain valid: unused IPv6 stays blocked
+        // outside the tunnel and is not added to AllowedIPs implicitly.
+        let coversIPv4 = allowed.contains("0.0.0.0/0") || (allowed.contains("0.0.0.0/1") && allowed.contains("128.0.0.0/1"))
+        let coversIPv6 = allowed.contains("::/0") || (allowed.contains("::/1") && allowed.contains("8000::/1"))
+        let needsIPv6 = addresses.contains { $0.contains(":") } || allowed.contains { $0.contains(":") }
+        guard coversIPv4, !needsIPv6 || coversIPv6 else {
+            throw AppError.message("AutoTurn не меняет ограничения AllowedIPs. Нужен профиль полного туннеля: 0.0.0.0/0 для IPv4 и ::/0 при использовании IPv6. Выборочную маршрутизацию настройте в AutoTurn.")
+        }
+        peer["allowedips"] = coversIPv6 ? "0.0.0.0/0, ::/0" : "0.0.0.0/0"
         for key in ["listenport", "jc", "jmin", "jmax", "s1", "s2", "s3", "s4"] {
             if let value = iface[key] { guard let n = UInt32(value), !key.hasPrefix("s") || n <= 65535, key != "listenport" || n <= 65535 else { throw AppError.message("Некорректный \(key)") } }
         }
@@ -120,7 +130,10 @@ struct Profile: Codable, Equatable {
         }
         lines += ["replace_peers=true", "public_key=\(hexKey(peer["publickey"]!))"]
         if let key = peer["presharedkey"] { lines.append("preshared_key=\(hexKey(key))") }
-        lines += ["endpoint=\(ip.contains(":") ? "[\(ip)]" : ip):\(endpointPort)", "replace_allowed_ips=true", "allowed_ip=0.0.0.0/0", "allowed_ip=::/0"]
+        let allowed = Self.list(peer["allowedips"] ?? "")
+        guard allowed == ["0.0.0.0/0"] || allowed == ["0.0.0.0/0", "::/0"] else { throw AppError.message("Неподдерживаемые AllowedIPs; требуется проверка профиля") }
+        lines += ["endpoint=\(ip.contains(":") ? "[\(ip)]" : ip):\(endpointPort)", "replace_allowed_ips=true"]
+        lines += allowed.map { "allowed_ip=\($0)" }
         lines.append("persistent_keepalive_interval=\(peer["persistentkeepalive"] ?? "25")")
         return lines.joined(separator: "\n") + "\n\n"
     }
@@ -194,6 +207,9 @@ struct NetworkObservation: Codable {
     // merely because an old observation finally reached the helper queue.
     var sampledAt: Date? = nil
     var sampledContinuouslyAt: TimeInterval? = nil
+    // Distinguishes an explicit Wi-Fi change/wake from routine observation.
+    // The local client preserves this revocation across mailbox coalescing.
+    var invalidatesSSIDTrust: Bool? = nil
 }
 struct ServiceStatus: Codable {
     var routingProtocol: Int? = 2
@@ -207,6 +223,10 @@ struct ServiceStatus: Codable {
     var network: String = "Сеть не определена"
     var message: String = "Импортируй профиль и установи службу"
     var guardActive: Bool = false
+    // Confirmed by the active helper, not the desired app preferences.
+    // Missing in older helper responses and nil when application is uncertain.
+    var routingMode: RoutingMode?
+    var guardPersistenceError: String? = nil
     var verifiedAt: Date?
     var events: [String] = []
     var eventLogError: String?
@@ -220,7 +240,20 @@ struct Policy {
     static func wantsVPN(mode: Mode, network: NetworkObservation, homes: [String]) -> Bool {
         if mode == .off { return false }
         if mode == .on { return true }
-        return !(network.available && network.ssid.map { homes.contains($0) } == true)
+        return !(network.available && isHome(network.ssid,homes:homes))
+    }
+    // Wi-Fi names are identifiers, not natural-language strings. Swift's
+    // canonical Unicode equivalence must not trust a different SSID byte sequence.
+    static func sameSSID(_ lhs: String?, _ rhs: String?) -> Bool {
+        switch (lhs,rhs) {
+        case (nil,nil): return true
+        case (let left?,let right?): return left.utf8.elementsEqual(right.utf8)
+        default: return false
+        }
+    }
+    static func isHome(_ ssid: String?, homes: [String]) -> Bool {
+        guard let ssid = ssid else { return false }
+        return homes.contains { sameSSID($0,ssid) }
     }
     static func next(index: Int, count: Int) -> Int { count > 0 ? (index + 1) % count : 0 }
     static func retryDelay(round: Int) -> TimeInterval { min(120, 30 * pow(2, Double(min(round, 2)))) }

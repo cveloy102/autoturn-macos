@@ -26,7 +26,7 @@ final class SetupAssistantState {
     var accessReadInFlight = false
 }
 
-enum SetupAction { case keychain, profile, location, service, notifications, notificationSettings, skipNotifications, refresh, finish, later }
+enum SetupAction { case keychain, profile, location, skipLocation, service, notifications, notificationSettings, skipNotifications, refresh, finish, later }
 
 enum SetupAssistantView {
     static func make(_ state: SetupReadiness, loading: Bool, version: String, action: @escaping (SetupAction) -> Void, files: @escaping ([URL]) -> Bool = { _ in false }) -> NSView {
@@ -45,7 +45,7 @@ enum SetupAssistantView {
             detail = "Добавь файл .conf от своего VPN-сервера. В разделе «Профили» можно отметить основной: новое подключение всегда начинается с него, остальные используются как резервные."
         case .location:
             title = "3 / Определение домашнего Wi-Fi"
-            detail = "Для режима «Авто» macOS требует доступ к геолокации, чтобы сообщить имя Wi-Fi. В системном запросе выбери «Разрешить».\n\nЕсли доступ уже отклонён: «Конфиденциальность и безопасность → Службы геолокации» — включи службы геолокации и AutoTurn. Затем вернись сюда. Координаты не сохраняются и не отправляются."
+            detail = "Для автоматического распознавания домашнего Wi-Fi macOS требует геолокацию. Можно разрешить её сейчас или продолжить без домашнего Wi-Fi. Это не мешает использовать VPN вручную или через Ethernet.\n\nЕсли доступ уже отклонён: «Конфиденциальность и безопасность → Службы геолокации» — включи службы геолокации и AutoTurn. Затем вернись сюда. Координаты не сохраняются и не отправляются."
         case .service:
             title = "4 / VPN-служба"
             detail = "Проверяем службу автоматически. Если её нет или требуется обновление, появится системный запрос macOS — подтверди его и введи пароль администратора. Дождись ответа службы: мастер продолжится сам. Если выбран «Выкл», он сохранится: VPN не включится."
@@ -54,8 +54,9 @@ enum SetupAssistantView {
             title = "5 / Уведомления об обновлениях"
             detail = "Разреши уведомления, чтобы узнавать о новой версии AutoTurn. Это необязательно для VPN.\n\nЕсли доступ отклонён: «Системные настройки → Уведомления → AutoTurn» — включи «Допуск уведомлений». Можно продолжить без них."
         case .ready:
-            title = "Все необходимые разрешения есть"
-            detail = "✓ Доступ к сохранённым профилям\n✓ Профиль VPN\n✓ Геолокация для «Авто» проверена\n✓ VPN-служба доступна\n\nAutoTurn продолжит проверять необходимые разрешения. Если доступ отозван, появятся инструкции по восстановлению. Домашние сети можно задать на вкладке «Дом»."
+            title = "VPN готов к использованию"
+            let location = state.locationChecked && state.locationGranted ? "✓ Геолокация для «Авто» разрешена" : "– Домашний Wi-Fi не настроен (можно включить позже)"
+            detail = "✓ Доступ к сохранённым профилям\n✓ Профиль VPN\n\(location)\n✓ VPN-служба доступна\n\nДомашние сети и разрешение геолокации можно настроить на вкладке «Дом». При неизвестном имени сети «Авто» считает её внешней и пытается подключить VPN."
         }
         content.addArrangedSubview(label(title,size:22))
         content.addArrangedSubview(label(detail,size:13,color:Palette.dim))
@@ -74,6 +75,7 @@ enum SetupAssistantView {
         case .location:
             if !state.locationChecked { content.addArrangedSubview(label("Проверяем разрешение геолокации…",size:12)) }
             else { button("Разрешить определение Wi-Fi…",.location,true); button("Я разрешил — проверить",.refresh) }
+            button("Продолжить без домашнего Wi-Fi",.skipLocation)
         case .service:
             if state.serviceInstalling || !state.serviceChecked {
                 content.addArrangedSubview(label(state.serviceMessage.isEmpty ? "Проверяем существующую VPN-службу…" : state.serviceMessage,size:12))
@@ -101,7 +103,7 @@ extension Controller {
         var state = SetupReadiness()
         state.keychainReady = !setup.loadingKeychain && settingsReadError == nil && setup.keychainError == nil && !setup.needsSettingsSave
         state.profileReady = !settings.profiles.isEmpty
-        state.locationRequired = true
+        state.locationRequired = SetupReadiness.requiresLocation(mode:settings.mode,skipped:UserDefaults.standard.bool(forKey:"setup.locationSkipped"))
         state.locationChecked = observer.locationAccessChecked
         state.locationGranted = observer.locationAccessChecked && !observer.locationPermissionMissing
         state.serviceReady = serviceAvailable && status.dnsProtocol == 1
@@ -182,7 +184,10 @@ extension Controller {
             else if setup.needsSettingsSave { persistAndConfigure() }
             else { do { _ = try Storage.load(); setup.keychainError = nil } catch { setup.keychainError = error.localizedDescription } }
         case .profile: importProfile()
-        case .location: observer.requestPermission()
+        case .location: requestHomePermission()
+        case .skipLocation:
+            if preview { setupTestReadiness?.locationRequired = false }
+            else { UserDefaults.standard.set(true,forKey:"setup.locationSkipped") }
         case .service: installService()
         case .notifications:
             UNUserNotificationCenter.current().requestAuthorization(options:[.alert]) { [weak self] _,_ in DispatchQueue.main.async { self?.auditSetup(force:true) } }

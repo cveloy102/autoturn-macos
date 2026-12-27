@@ -60,9 +60,10 @@ for cidr in ["/192.0.2.1/32", "192.0.2.1/32/", "192.0.2.1//32", "192.0.2.1/+32",
 for endpoint in ["-bad.example:51820", "bad..example:51820", "host:evil:51820", "999.999.999.999:51820", "2001:db8::1:51820"] {
     check(rejects { _ = try Profile.parse(config.replacingOccurrences(of: "198.51.100.10:51820", with: endpoint), name: "Audit") }, "Malformed endpoint rejected: \(endpoint)")
 }
-for endpoint in ["vpn.example:51820", "[2001:db8::1]:51820", "198.51.100.10:51820"] {
+for endpoint in ["vpn.example:51820", "198.51.100.10:51820"] {
     check(!rejects { _ = try Profile.parse(config.replacingOccurrences(of: "198.51.100.10:51820", with: endpoint), name: "Audit") }, "Valid endpoint accepted: \(endpoint)")
 }
+check(rejects { _ = try Profile.parse(config.replacingOccurrences(of: "198.51.100.10:51820", with: "[2001:db8::1]:51820"), name: "Audit") }, "Unsupported IPv6 Endpoint rejected before connect")
 func readLine(_ payload: String, limit: Int) throws -> Data {
     var fds: [Int32] = [-1, -1]
     guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw AppError.message("socketpair failed") }
@@ -182,7 +183,13 @@ let journalPath = directory.appendingPathComponent("recovery-journal.json").path
 let savedJournal = Tunnel.Journal(endpoint:"198.51.100.10",gateway:"192.168.1.1",dnsKey:"State:/Network/Service/AutoTurn-test/DNS")
 try JSONEncoder().encode(savedJournal).write(to:URL(fileURLWithPath:journalPath))
 var failDNSRemoval = true, routeCode: Int32 = 1, routeOutput = "route: permission denied", routeDeletes = 0
-let recoveryTunnel = Tunnel(journal:journalPath,command:{ _,_ in routeDeletes += 1; return CommandResult(code:routeCode,output:routeOutput) },removeDNS:{ _ in if failDNSRemoval { throw AppError.message("simulated DNS failure") } })
+func routeInfo(_ destination: String, _ gateway: String, flags: String = "UP,GATEWAY,HOST,DONE,STATIC") -> String {
+    "   route to: 198.51.100.10\ndestination: " + destination + "\n    gateway: " + gateway + "\n      flags: <" + flags + ">\n"
+}
+let recoveryTunnel = Tunnel(journal:journalPath,command:{ _,args in
+    if args[1] == "get" { return CommandResult(code:0,output:routeInfo("198.51.100.10","192.168.1.1")) }
+    routeDeletes += 1; return CommandResult(code:routeCode,output:routeOutput)
+},removeDNS:{ _ in if failDNSRemoval { throw AppError.message("simulated DNS failure") } })
 check(rejects { try recoveryTunnel.recoverJournal() } && FileManager.default.fileExists(atPath:journalPath),"Failed DNS recovery retains journal and reports failure")
 failDNSRemoval = false
 check(rejects { try recoveryTunnel.stop() } && FileManager.default.fileExists(atPath:journalPath),"Nonzero route deletion exit preserves recovery journal")
@@ -194,6 +201,125 @@ check(!rejects { try recoveryTunnel.stop() } && !FileManager.default.fileExists(
 try JSONEncoder().encode(Tunnel.Journal(endpoint:"invalid",gateway:"192.168.1.1",dnsKey:nil)).write(to:URL(fileURLWithPath:journalPath))
 let deletesBeforeInvalid = routeDeletes
 check(rejects { try recoveryTunnel.stop() } && routeDeletes == deletesBeforeInvalid,"Malformed journal cannot execute a route mutation")
+
+// Two-phase route intent, crash recovery, synthetic DNS and PF commands all
+// run against injected fakes. The only filesystem target is the test directory.
+do {
+    let path = directory.appendingPathComponent("transaction.json").path
+    let ip = "198.51.100.10", gw = "192.168.1.1"
+    var owned: String?, rejectSave: Int?, writes = 0, adds = 0, deletes = 0, dnsAdds = 0
+    var failDelete = false, unreadableRoute = false
+    var events: [String] = [], dnsKeys = Set<String>()
+    func entry() -> Tunnel.Journal? { try? JSONDecoder().decode(Tunnel.Journal.self,from:Data(contentsOf:URL(fileURLWithPath:path))) }
+    let fake = Tunnel(journal:path,command:{ _,args in
+        switch args[1] {
+        case "get":
+            if unreadableRoute { return CommandResult(code:0,output:"unexpected format") }
+            return CommandResult(code:0,output:owned.map { routeInfo(ip,$0) } ?? routeInfo("default",gw,flags:"UP,GATEWAY,STATIC"))
+        case "add":
+            adds += 1; events.append("add")
+            check(entry()?.pending?.endpoint == ip && entry()?.endpoint == nil,"Kernel add must follow persisted intent, invisible as an owned route to older helpers")
+            if owned != nil { return CommandResult(code:1,output:"File exists") }
+            owned = gw
+        case "delete":
+            deletes += 1; events.append("delete")
+            if failDelete { return CommandResult(code:1,output:"permission denied") }
+            owned = nil
+        default: fatalError("unexpected command")
+        }
+        return CommandResult(code:0,output:"")
+    },removeDNS:{ dnsKeys.remove($0) },writeJournal:{ record,path in
+        writes += 1
+        if writes == rejectSave { throw AppError.message("fixture: journal unavailable") }
+        try Tunnel.persist(record,path)
+    })
+    rejectSave = writes+1
+    check(rejects { try fake.installEndpoint(ip,gateway:gw) } && adds == 0 && owned == nil && entry() == nil,"Failed intent leaves host routes untouched")
+    owned = "192.168.1.42"; rejectSave = nil
+    check(rejects { try fake.installEndpoint(ip,gateway:gw) } && owned == "192.168.1.42" && deletes == 0 && entry() == nil,"EEXIST must not claim or delete another route")
+    owned = nil; rejectSave = writes+2
+    check(rejects { try fake.installEndpoint(ip,gateway:gw) } && owned == nil && deletes == 1 && entry() == nil,"Failure to confirm successful add rolls back only our route")
+    rejectSave = writes+2; failDelete = true
+    check(rejects { try fake.installEndpoint(ip,gateway:gw) } && owned == gw && entry()?.pending != nil,"Failed rollback keeps recovery intent")
+    rejectSave = nil; failDelete = false
+    try fake.stop()
+    check(owned == nil && entry() == nil,"Stop retries in-memory ownership after an I/O failure")
+    try fake.installEndpoint(ip,gateway:gw)
+    let perms = try FileManager.default.attributesOfItem(atPath:path)[.posixPermissions] as? NSNumber
+    check(entry()?.endpoint == ip && entry()?.pending == nil && perms?.intValue == 0o600,"Confirmed route journal is private")
+    rejectSave = writes+1
+    check(rejects { try fake.installDNS { dnsKeys.insert($0); dnsAdds += 1 } } && dnsAdds == 0 && entry()?.dnsKey == nil && entry()?.endpoint == ip,"Failed DNS intent leaves original route journal intact and doesn't add DNS")
+    rejectSave = nil
+    try fake.installDNS { key in
+        check(entry()?.dnsKey == key && entry()?.endpoint == ip,"DNS mutation preceded by complete committed journal")
+        dnsKeys.insert(key); dnsAdds += 1
+    }
+    owned = "192.168.1.42"
+    let before = deletes
+    try fake.stop()
+    check(dnsKeys.isEmpty && deletes == before && owned == "192.168.1.42" && entry() == nil,"Stop does not delete a replacement route with different gateway")
+
+    try Tunnel.persist(Tunnel.Journal(endpoint:nil,gateway:nil,dnsKey:nil,pending:.init(endpoint:ip,gateway:gw)),path)
+    owned = gw
+    check(rejects { try fake.recoverJournal() } && deletes == before && entry()?.pending != nil,"Unknown ownership after interrupted add is reported; matching route is not deleted")
+    owned = nil
+    try fake.recoverJournal()
+    check(entry() == nil && deletes == before,"Interrupted intent with no matching host route clears idempotently")
+    try Tunnel.persist(Tunnel.Journal(endpoint:ip,gateway:gw,dnsKey:nil),path)
+    unreadableRoute = true
+    check(rejects { try fake.recoverJournal() } && deletes == before && entry() != nil,"Unreadable route state is not treated as absence/permission to delete")
+    unreadableRoute = false; try fake.recoverJournal()
+    try Tunnel.persist(Tunnel.Journal(endpoint:ip,gateway:nil,dnsKey:"State:/Network/Service/AutoTurn-test/DNS"),path)
+    dnsKeys.insert("State:/Network/Service/AutoTurn-test/DNS")
+    check(rejects { try fake.recoverJournal() } && !dnsKeys.isEmpty && entry() != nil,"Validate the entire journal before touching even a valid DNS key")
+    check(rejects { try Tunnel.persist(Tunnel.Journal(endpoint:ip,gateway:gw,dnsKey:nil),directory.appendingPathComponent("no-subdirectory/journal.json").path) },"Real write failure from an absent parent directory propagates")
+}
+do {
+    var loads = 0, kills4 = 0, kills6 = 0, fail6 = false, failRemove = false
+    var missingAnchor = false, failRead = false, enables = 0, releases = 0
+    let guardPF = TrafficGuard { args,_ in
+        if args == ["-sr"] {
+            if failRead { throw AppError.message("fixture: PF read failure") }
+            return missingAnchor ? "pass all" : "anchor \"com.apple/*\""
+        }
+        if args == ["-E"] { enables += 1; return "Token : 42" }
+        if args.first == "-X" { releases += 1 }
+        if args.contains("-f") { loads += 1 }
+        if args.contains("-F") && failRemove { throw AppError.message("fixture: uncertain flush") }
+        if args == ["-k","0.0.0.0/0"] { kills4 += 1 }
+        if args == ["-k","::/0"] { kills6 += 1; if fail6 { throw AppError.message("fixture: partial state purge") } }
+        return ""
+    }
+    let uplink = PhysicalNetwork(interface:"en0",gateway:"192.168.1.1",service:"test")
+    try guardPF.configureEndpointDNS(["192.0.2.54","192.0.2.53"],physical:uplink)
+    try guardPF.apply(tunnel:nil,profile:nil)
+    try guardPF.configureEndpointDNS(["192.0.2.53","192.0.2.54","192.0.2.53"],physical:uplink)
+    try guardPF.apply(tunnel:nil,profile:nil)
+    check(loads == 1 && kills4 == 1 && kills6 == 1,"Equivalent DNS allow sets do not evict other connections again")
+    try guardPF.configureEndpointDNS([],physical:uplink); fail6 = true
+    check(rejects { try guardPF.apply(tunnel:nil,profile:nil) } && !guardPF.active,"Partial purge cannot report confirmed fail-closed state")
+    fail6 = false
+    try guardPF.configureEndpointDNS(["192.0.2.53","192.0.2.54"],physical:uplink)
+    try guardPF.apply(tunnel:nil,profile:nil)
+    check(guardPF.active && loads == 3 && kills4 == 3 && kills6 == 3,"Previous policy after a partial transition reinstalls and purges both families")
+    failRemove = true
+    check(rejects { try guardPF.remove() } && !guardPF.active,"An uncertain release cannot be advertised as active protection")
+    try guardPF.apply(tunnel:nil,profile:nil)
+    check(guardPF.active && loads == 4,"Reapply after failed removal must not skip the anchor load")
+    missingAnchor = true
+    check(rejects { try guardPF.apply(tunnel:nil,profile:nil) } && !guardPF.active,"An absent system anchor cannot be reported as confirmed protection")
+    check(loads == 4 && enables == 1 && releases == 0,"Missing anchor must not mutate root PF rules or release the active reference")
+    missingAnchor = false
+    try guardPF.apply(tunnel:nil,profile:nil)
+    check(guardPF.active && loads == 5 && kills4 == 5 && kills6 == 5,"Recovery after anchor loss must reinstall the guard and purge stale states")
+    failRead = true
+    check(rejects { try guardPF.apply(tunnel:nil,profile:nil) } && !guardPF.active,"Unreadable PF rules cannot be reported as confirmed protection")
+    failRead = false
+    try guardPF.apply(tunnel:nil,profile:nil)
+    check(guardPF.active && loads == 6 && kills4 == 6 && kills6 == 6 && enables == 1 && releases == 0,"Recovery after read failure reinstalls protection without releasing PF reference")
+    try guardPF.apply(tunnel:nil,profile:nil)
+    check(loads == 6 && kills4 == 6 && kills6 == 6,"Verified identical rule application still avoids global purge")
+}
 
 print("Audit: \(checks) checks, \(failures) failures. No system network or Keychain changes.")
 if failures > 0 { exit(1) }

@@ -25,7 +25,8 @@ func fill(_ view: NSView, color: NSColor = Palette.bg) { view.wantsLayer = true;
 func pin(_ view: NSView, inside parent: NSView, inset: CGFloat = 24) { parent.addSubview(view); view.translatesAutoresizingMaskIntoConstraints = false; NSLayoutConstraint.activate([view.leadingAnchor.constraint(equalTo:parent.leadingAnchor,constant:inset),view.trailingAnchor.constraint(equalTo:parent.trailingAnchor,constant:-inset),view.topAnchor.constraint(equalTo:parent.topAnchor,constant:inset),view.bottomAnchor.constraint(equalTo:parent.bottomAnchor,constant:-inset)]) }
 final class ActionButton: NSButton {
     var actionBlock: (() -> Void)?
-    var primary: Bool
+    var primary: Bool { didSet { syncAccessibilityState() } }
+    var tracksSelection = false { didSet { syncAccessibilityState() } }
     var tabStyle = false
     var rowStyle = false
     var menuStyle = false
@@ -33,7 +34,7 @@ final class ActionButton: NSButton {
     var creamPrimary = false
     var menuIcon: String?
     var profileSubtitle: String?
-    var profileState: String?
+    var profileState: String? { didSet { syncAccessibilityState() } }
     var profileMark = ""
     init(_ text: String, primary: Bool = false, action: @escaping () -> Void) {
         self.primary = primary
@@ -43,6 +44,11 @@ final class ActionButton: NSButton {
         setContentHuggingPriority(.defaultHigh,for:.horizontal)
         setContentCompressionResistancePriority(.required,for:.horizontal)
         setContentCompressionResistancePriority(.required,for:.vertical)
+    }
+    private func syncAccessibilityState() {
+        if let profileState = profileState { setAccessibilityValue(profileState) }
+        else if tracksSelection { setAccessibilityValue(primary ? "Выбрано" : "Не выбрано") }
+        if tracksSelection { setAccessibilitySelected(primary) }
     }
     override var intrinsicContentSize: NSSize { NSSize(width:ceil((title as NSString).size(withAttributes:[.font:font!]).width)+28,height:menuStyle ? 30 : 38) }
     override func draw(_ dirtyRect: NSRect) {
@@ -156,6 +162,20 @@ final class ConsoleSurface: ProfileDropView {
 
 }
 
+// An SSID is one opaque name, not a CSV token. Keep exactly the names already
+// loaded from settings; a previous release's split tokens cannot be inferred.
+struct TrustedSSIDList {
+    private(set) var names: [String]
+    init(_ names: [String]) { self.names = names }
+    mutating func add(_ name: String) throws {
+        guard !name.isEmpty, name.utf8.count <= 32 else { throw AppError.message("Имя Wi-Fi должно содержать от 1 до 32 байт UTF-8.") }
+        guard !names.contains(where:{ $0.utf8.elementsEqual(name.utf8) }) else { return }
+        guard names.count < 32 else { throw AppError.message("Можно сохранить не более 32 домашних сетей.") }
+        names.append(name)
+    }
+    mutating func remove(at index: Int) { guard names.indices.contains(index) else { return }; names.remove(at:index) }
+}
+
 final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
     var settings = Settings(), status = ServiceStatus()
     var applicationVersion: String {
@@ -195,7 +215,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         do {
             var loaded = try Storage.load()
             if recoveryRequestedWhileLocked { loaded.mode = .off }
-            settings = loaded; persistedRouting = loaded.routing; settingsReadError = nil; recoveryRequestedWhileLocked = false
+            settings = loaded; homeDraft = nil; persistedRouting = loaded.routing; settingsReadError = nil; recoveryRequestedWhileLocked = false
             do { try Storage.restoreLaunchAtLogin(&settings) } catch { showError(error) }
             persistAndConfigure(); buildPage(); observer.report()
         } catch { settingsReadError = error.localizedDescription; buildPage() }
@@ -204,7 +224,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
     var serviceAvailable = false, busy = false, checkingConnection = false, checkingUpdate = false, polling = false
     var window: NSWindow!, body = NSView(), page = NSStackView(), footer: NSTextField!
     var tab = "Соединение"
-    let routingDatabase = RoutingDatabase()
+    let routingDatabase = RoutingDatabase(cacheURL: CommandLine.arguments.contains("--ui-self-check") || CommandLine.arguments.contains("--render-preview") ? URL(fileURLWithPath:"/dev/null") : nil)
     var routingSelectedID: String?, routingQuery = "", routingFeedback = ""
     var routingBusy = false
     var routingTimer: Timer?
@@ -217,15 +237,26 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
     var consoleAppearance: ConsoleAppearance { testConsoleAppearance ?? ConsoleAppearance(rawValue:UserDefaults.standard.string(forKey:"appearance.console") ?? "") ?? .console }
     var testMenuAppearance: MenuAppearance?
     var menuAppearance: MenuAppearance { testMenuAppearance ?? MenuAppearance(rawValue:UserDefaults.standard.string(forKey:"appearance.menu") ?? "") ?? .instrument }
-    weak var pendingHomeField: NSTextField?
+    var homeDraft: TrustedSSIDList?
+    var homeRows: NSStackView?
+    var homeDraftMessage: NSTextField?
+    var homeSaveButton: ActionButton?
     var homeNetworkLabel:NSTextField?
+    var eventsLogField: NSTextField?
+    var eventsScroll: StackScroll?
     var navigation: NSStackView?
     var statusItem: NSStatusItem!, popover = StableMenuPanel()
     var localClickMonitor: Any?, globalClickMonitor: Any?, resignObserver: NSObjectProtocol?
     var renderedMenuRevision = "", observedRevision = "", renderedStatusRevision = ""
     var lastStatusRefresh = Date.distantPast
     let observeLiveNetwork = CommandLine.arguments.contains("--observe-live-network")
-    let client = ServiceClient(), observer = NetworkObserver(), updater = Updater()
+    let client = ServiceClient(), updater = Updater()
+    let observer: NetworkObserver = {
+        if CommandLine.arguments.contains("--ui-self-check") || CommandLine.arguments.contains("--render-preview") {
+            return NetworkObserver(sampling:{ NetworkObservation(available:false,interface:nil,ssid:nil,gateway:nil) },monitoring:false)
+        }
+        return NetworkObserver()
+    }()
     let updateHistory = UpdateHistory()
     var updateTimer: Timer?
     var consoleProfileButtons: [(Profile,ActionButton)] = []
@@ -274,7 +305,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
                 switch result {
                 case .success(var loaded):
                     if self.recoveryRequestedWhileLocked { loaded.mode = .off }
-                    self.settings = loaded; self.persistedRouting = loaded.routing; self.settingsReadError = nil
+                    self.settings = loaded; self.homeDraft = nil; self.persistedRouting = loaded.routing; self.settingsReadError = nil
                     do { try Storage.restoreLaunchAtLogin(&self.settings) } catch { self.showError(error) }
                 case .failure(let error): self.settingsReadError = error.localizedDescription
                 }
@@ -314,7 +345,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         nav.arrangedSubviews.forEach { nav.removeArrangedSubview($0); $0.removeFromSuperview() }
         for name in ["Соединение","Профили","Маршруты","Домашняя сеть","События","Настройки"] {
             let button = ActionButton(name == "Профили" ? "Профили \(settings.profiles.count)" : name == "Домашняя сеть" ? "Дом" : name,primary:tab == name) { [weak self] in self?.selectTab(name) }
-            button.tabStyle = true; if sidebar { button.widthAnchor.constraint(equalToConstant:158).isActive = true }; button.font = NSFont.monospacedSystemFont(ofSize:10,weight:.regular); nav.addArrangedSubview(button)
+            button.tabStyle = true; button.tracksSelection = true; if sidebar { button.widthAnchor.constraint(equalToConstant:158).isActive = true }; button.font = NSFont.monospacedSystemFont(ofSize:10,weight:.regular); nav.addArrangedSubview(button)
         }
         nav.addArrangedSubview(NSView())
         if let release = updater.candidate {
@@ -336,6 +367,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         buildNavigation()
         body.subviews.forEach { $0.removeFromSuperview() }; page = stack(spacing:10); let scroll = StackScroll(page); pin(scroll,inside:body,inset:0)
         consoleProfileButtons = []; consoleEventsField = nil; connectionCheckField = nil
+        homeRows = nil; homeDraftMessage = nil; homeSaveButton = nil; homeNetworkLabel = nil
+        eventsLogField = nil; eventsScroll = nil
         connectionTitle = nil; connectionMessage = nil; connectionNetwork = nil; connectionProfile = nil; connectionGuard = nil
         if profileImports.count > 0 { page.addArrangedSubview(label("Профилей в очереди: \(profileImports.count). Импорт начнётся после текущей операции и проверки доступа.",size:11,color:Palette.green)) }
         if let error = settingsReadError {
@@ -375,8 +408,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
             let card = NSView(); fill(card,color:Palette.ink); card.layer?.cornerRadius = 10
             pin(hero,inside:card,inset:18); left.addArrangedSubview(card); card.widthAnchor.constraint(equalTo:left.widthAnchor).isActive = true
         } else { left.addArrangedSubview(hero); hero.widthAnchor.constraint(equalTo:left.widthAnchor).isActive = true }
-        connectionNetwork = label(status.network,size:11); connectionProfile = label(status.profileName ?? selectedProfile()?.name ?? "не выбран",size:11)
-        connectionGuard = label(status.guardActive ? (settings.routing.mode == .rules ? "По правилам" : "Заблокирован") : "Разрешён",size:11,color:Palette.dim)
+        connectionNetwork = label(networkDescription(),size:11); connectionProfile = label(profileDescription(),size:11)
+        connectionGuard = label(directAccessDescription(),size:11,color:guardColor())
         connectionCheckField = label(verificationDescription(),size:11)
         let facts = stack(spacing:18)
         func cell(_ name:String,_ value:NSTextField) -> NSStackView {
@@ -395,12 +428,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         left.addArrangedSubview(actions)
         left.addArrangedSubview(ActionButton("Восстановить обычный интернет") { [weak self] in self?.emergencyRestore() })
         if !serviceAvailable { left.addArrangedSubview(ActionButton("Установить VPN-службу…") { [weak self] in self?.installService() }) }
-        left.addArrangedSubview(label("При сбое — резерв по порядку. Прямой доступ закрыт до восстановления.",size:10,color:Palette.dim))
+        left.addArrangedSubview(label("При сбое — резерв по порядку. VPN-направления защищены от прямого доступа при работающей блокировке.",size:10,color:Palette.dim))
         right.addArrangedSubview(label("ПРОФИЛИ / ПО ПОРЯДКУ",size:10,color:Palette.dim))
         for profile in settings.profiles.prefix(3) {
             let current = profile.id == (status.profileID ?? settings.selectedID)
             let button = ActionButton(String(profile.name.prefix(19)),primary:current) { [weak self] in self?.requestProfileSwitch(profile) }
-            button.rowStyle = true; button.profileSubtitle = profile.id == settings.primaryProfileID ? "Основной · AmneziaWG" : "AmneziaWG"; button.profileState = current ? "выбран" : "резерв"; button.profileMark = current ? "✓" : "·"; button.font = NSFont.monospacedSystemFont(ofSize:11,weight:.regular); button.toolTip = profile.name
+            button.rowStyle = true; button.profileSubtitle = profile.id == settings.primaryProfileID ? "Основной · AmneziaWG" : "AmneziaWG"; button.profileState = current ? selectedProfileState() : "резерв"; button.profileMark = current ? "✓" : "·"; button.font = NSFont.monospacedSystemFont(ofSize:11,weight:.regular); button.toolTip = profile.name; button.setAccessibilityLabel(profile.name); button.tracksSelection = true
             right.addArrangedSubview(button)
             button.heightAnchor.constraint(equalToConstant:50).isActive = true; button.widthAnchor.constraint(equalTo:right.widthAnchor).isActive = true
             consoleProfileButtons.append((profile,button))
@@ -419,7 +452,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
     }
     func modeButtons() -> NSStackView {
         let modes = stack(vertical:false,spacing:0)
-        for (mode,title) in [(Mode.auto,"Авто"),(.on,"Включить"),(.off,"Выключить")] { modes.addArrangedSubview(ActionButton(title,primary:settings.mode == mode) { [weak self] in self?.setMode(mode) }) }
+        for (mode,title) in [(Mode.auto,"Авто"),(.on,"Включить"),(.off,"Выключить")] {
+            let button = ActionButton(title,primary:settings.mode == mode) { [weak self] in self?.setMode(mode) }
+            button.tracksSelection = true; modes.addArrangedSubview(button)
+        }
         modes.distribution = .fillEqually
         return modes
     }
@@ -435,13 +471,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
             let row = stack(vertical:false,spacing:6)
             let active = profile.id == (status.profileID ?? settings.selectedID)
             let select = ActionButton("\(active ? "✓" : String(index+1))  \(String(profile.name.prefix(consoleAppearance == .workspace ? 14 : 22)))",primary:active) { [weak self] in self?.requestProfileSwitch(profile) }
-            select.rowStyle = true; select.setContentHuggingPriority(.init(1),for:.horizontal); row.addArrangedSubview(select)
+            select.rowStyle = true; select.tracksSelection = true; select.setAccessibilityLabel(profile.name); select.setContentHuggingPriority(.init(1),for:.horizontal); row.addArrangedSubview(select)
             let protocolLabel = label("AWG 3.1",size:11,color:Palette.dim); protocolLabel.widthAnchor.constraint(equalToConstant:68).isActive = true; row.addArrangedSubview(protocolLabel)
-            row.addArrangedSubview(ActionButton("↑") { [weak self] in guard let self = self, index > 0 else { return }; self.settings.profiles.swapAt(index,index-1); self.persistAndConfigure() })
-            row.addArrangedSubview(ActionButton("↓") { [weak self] in guard let self = self, index+1 < self.settings.profiles.count else { return }; self.settings.profiles.swapAt(index,index+1); self.persistAndConfigure() })
+            let up = ActionButton("↑") { [weak self] in guard let self = self, index > 0, index < self.settings.profiles.count else { return }; self.settings.profiles.swapAt(index,index-1); self.persistAndConfigure() }
+            up.isEnabled = index > 0; up.setAccessibilityLabel("Переместить \(profile.name) выше"); up.toolTip = "Переместить выше"; row.addArrangedSubview(up)
+            let down = ActionButton("↓") { [weak self] in guard let self = self, index+1 < self.settings.profiles.count else { return }; self.settings.profiles.swapAt(index,index+1); self.persistAndConfigure() }
+            down.isEnabled = index+1 < settings.profiles.count; down.setAccessibilityLabel("Переместить \(profile.name) ниже"); down.toolTip = "Переместить ниже"; row.addArrangedSubview(down)
             let primary = profile.id == settings.primaryProfileID
             let primaryButton = ActionButton(primary ? "★ Основной" : "☆ Основной",primary:primary) { [weak self] in self?.settings.primaryID = profile.id; self?.persistAndConfigure() }
-            primaryButton.toolTip = "Каждое новое подключение начинается с основного профиля. При отказе используются резервные."
+            primaryButton.tracksSelection = true; primaryButton.setAccessibilityLabel("Основной профиль \(profile.name)"); primaryButton.toolTip = "Каждое новое подключение начинается с основного профиля. При отказе используются резервные."
             row.addArrangedSubview(primaryButton)
             row.addArrangedSubview(ActionButton("Удалить") { [weak self] in self?.removeProfile(profile) })
             list.addArrangedSubview(row); row.widthAnchor.constraint(equalTo:list.widthAnchor).isActive = true
@@ -450,25 +488,68 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         page.addArrangedSubview(label("Новое подключение всегда начинается с основного профиля. Если он не отвечает — пробуем резервные по порядку. На рабочем резерве остаёмся до следующего подключения.",size:11,color:Palette.dim))
     }
     func homePage() {
-        page.addArrangedSubview(label("[ 03 / TRUSTED NETWORKS ]",size:11,color:Palette.red)); page.addArrangedSubview(heading("Дома — без VPN_")); page.addArrangedSubview(label("Маршруты уже настроены на роутере.",color:Palette.dim))
-        let current = observer.snapshot()
-        homeNetworkLabel = label("Текущий Wi-Fi: \(current.ssid ?? "название недоступно")"); page.addArrangedSubview(homeNetworkLabel!)
-        page.addArrangedSubview(ActionButton("Открыть настройки геолокации…") { [weak self] in self?.observer.requestPermission() })
-        let field = NSTextField(string:settings.homeSSIDs.joined(separator:"\n")); field.font = NSFont.monospacedSystemFont(ofSize:13,weight:.regular); field.textColor = Palette.ink; field.backgroundColor = Palette.panel; field.placeholderString = "Home_5G, Home_2G"; field.heightAnchor.constraint(equalToConstant:65).isActive = true; page.addArrangedSubview(field)
-        let row = stack(vertical:false)
-        row.addArrangedSubview(ActionButton("Добавить текущую") { [weak self, weak field] in
+        page.addArrangedSubview(label("[ 03 / TRUSTED NETWORKS ]",size:11,color:Palette.red)); page.addArrangedSubview(heading("Дома — без VPN_")); page.addArrangedSubview(label("В режиме «Авто» VPN отключается только в одной из сохранённых Wi-Fi сетей.",color:Palette.dim))
+        homeDraft = homeDraft ?? TrustedSSIDList(settings.homeSSIDs)
+        homeNetworkLabel = label(homeNetworkDescription(observer.snapshot())); page.addArrangedSubview(homeNetworkLabel!)
+        page.addArrangedSubview(ActionButton("Настройки геолокации macOS…") { [weak self] in self?.requestHomePermission() })
+        let rows = stack(spacing:6); homeRows = rows; page.addArrangedSubview(rows)
+        let field = NSTextField(string:""); field.font = NSFont.monospacedSystemFont(ofSize:13,weight:.regular); field.textColor = Palette.ink; field.backgroundColor = Palette.panel; field.placeholderString = "Точное имя одной Wi-Fi сети"; field.setAccessibilityLabel("Имя домашней Wi-Fi сети"); field.heightAnchor.constraint(equalToConstant:34).isActive = true; page.addArrangedSubview(field)
+        let row = stack(vertical:false,spacing:8)
+        row.addArrangedSubview(ActionButton("Добавить имя") { [weak self,weak field] in
             guard let self = self, let field = field else { return }
-            guard let ssid = self.observer.snapshot().ssid else {
-                self.pendingHomeField = field; self.observer.requestPermission(); return
-            }
-            self.addHomeSSID(ssid,to:field)
+            if self.addHomeSSID(field.stringValue) { field.stringValue = "" }
         })
-        row.addArrangedSubview(ActionButton("Сохранить сети",primary:true) { [weak self] in guard let self = self else { return }; let homes = field.stringValue.components(separatedBy:CharacterSet(charactersIn:",\n")).map { $0.trimmingCharacters(in:.whitespaces) }.filter { !$0.isEmpty }; guard homes.count <= 32, homes.allSatisfy({$0.utf8.count <= 32}) else { self.showError(AppError.message("Слишком длинное название сети")); return }; self.settings.homeSSIDs = Array(NSOrderedSet(array:homes)) as? [String] ?? homes; self.persistAndConfigure() })
-        row.addArrangedSubview(NSView()); page.addArrangedSubview(row)
-        page.addArrangedSubview(ActionButton("Настройки геолокации macOS…") { [weak self] in self?.observer.requestPermission() })
-        page.addArrangedSubview(label("Разреши AutoTurn доступ к геолокации, чтобы определять домашний Wi-Fi. Разрешение включается в системных настройках macOS.",size:11,color:Palette.dim))
+        row.addArrangedSubview(ActionButton("Добавить текущую") { [weak self] in
+            guard let self = self else { return }
+            guard let ssid = self.observer.snapshot().ssid else {
+                self.homeDraftMessage?.stringValue = "Имя сети недоступно. Для Wi-Fi разреши геолокацию и нажми снова. Ethernet не имеет имени Wi-Fi."
+                if self.observer.snapshot().available && self.observer.locationPermissionMissing { self.requestHomePermission() }
+                return
+            }
+            _ = self.addHomeSSID(ssid)
+        })
+        page.addArrangedSubview(row)
+        homeDraftMessage = label("Добавляй сети по одной. Запятые и пробелы в имени сохраняются буквально.",size:11,color:Palette.dim); page.addArrangedSubview(homeDraftMessage!)
+        let save = ActionButton("Сохранить сети",primary:true) { [weak self] in self?.saveHomeSSIDs() }; homeSaveButton = save; page.addArrangedSubview(save)
+        refreshHomeRows()
         let login = NSButton(checkboxWithTitle:"Запускать AutoTurn при входе",target:self,action:#selector(toggleLogin(_:))); login.state = settings.launchAtLogin ? .on : .off; page.addArrangedSubview(login)
-        page.addArrangedSubview(label("В настройках геолокации включи службы геолокации и разреши AutoTurn. После разрешения текущая сеть появится здесь; нажми «Сохранить сети». Ethernet считаем внешней сетью.",size:11,color:Palette.dim))
+        page.addArrangedSubview(label("Для чтения имени Wi-Fi macOS требует геолокацию. Ethernet и Wi-Fi с неизвестным именем считаются внешней сетью. В режиме «Авто» AutoTurn пытается подключить VPN, если домашняя сеть не подтверждена.",size:11,color:Palette.dim))
+        if !settings.homeSSIDs.isEmpty { page.addArrangedSubview(label("Если обновляешься с 1.0.7 или старше и в имени сети есть запятая или пробелы по краям, проверь сохранённый список: прежняя версия могла изменить имя.",size:11,color:Palette.dim)) }
+    }
+    func requestHomePermission() {
+        if !preview { UserDefaults.standard.removeObject(forKey:"setup.locationSkipped") }
+        observer.requestPermission()
+    }
+    func homeNetworkDescription(_ network: NetworkObservation) -> String {
+        if let name = network.ssid { return "Текущий Wi-Fi: \(name)" }
+        return network.available ? "Текущий Wi-Fi: имя недоступно (возможно Ethernet)" : "Нет подтверждённого сетевого подключения"
+    }
+    func refreshHomeRows() {
+        guard let rows = homeRows, let draft = homeDraft else { return }
+        rows.arrangedSubviews.forEach { rows.removeArrangedSubview($0); $0.removeFromSuperview() }
+        if draft.names.isEmpty { rows.addArrangedSubview(label("Домашних сетей пока нет.",size:11,color:Palette.dim)) }
+        for (index,name) in draft.names.enumerated() {
+            let title = label("«\(name)»",size:12); title.isSelectable = true; title.setContentHuggingPriority(.init(1),for:.horizontal)
+            let delete = ActionButton("Удалить") { [weak self] in self?.homeDraft?.remove(at:index); self?.refreshHomeRows() }
+            delete.setAccessibilityLabel("Удалить домашнюю сеть \(name)")
+            let row = stack([title,NSView(),delete],vertical:false,spacing:8); rows.addArrangedSubview(row); row.widthAnchor.constraint(equalTo:rows.widthAnchor).isActive = true
+        }
+        homeSaveButton?.isEnabled = !draft.names.elementsEqual(settings.homeSSIDs,by:{ $0.utf8.elementsEqual($1.utf8) })
+        page.needsLayout = true
+        window.contentView?.needsLayout = true
+    }
+    @discardableResult func addHomeSSID(_ name:String) -> Bool {
+        do { try homeDraft?.add(name); homeDraftMessage?.stringValue = "Список подготовлен. Нажми «Сохранить сети», чтобы применить."; refreshHomeRows(); return true }
+        catch { homeDraftMessage?.stringValue = error.localizedDescription; return false }
+    }
+    func saveHomeSSIDs() {
+        guard let draft = homeDraft else { return }
+        let previous = settings.homeSSIDs
+        settings.homeSSIDs = draft.names
+        if persistAndConfigure() {
+            homeDraftMessage?.stringValue = "Домашние сети сохранены."
+            if !draft.names.isEmpty && settings.mode == .auto && !preview { UserDefaults.standard.removeObject(forKey:"setup.locationSkipped"); auditSetup() }
+        } else { settings.homeSSIDs = previous; refreshHomeRows() }
     }
     func settingsPage() {
         page.addArrangedSubview(label("[ 05 / PREFERENCES ]",size:11,color:Palette.red))
@@ -528,27 +609,28 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         add("Завершить…") { [weak self] in self?.quit() }
         if let view = popover.contentViewController?.view { menu.popUp(positioning:nil,at:NSPoint(x:170,y:view.bounds.height-58),in:view) }
     }
-    func addHomeSSID(_ ssid:String,to field:NSTextField) {
-        var homes = field.stringValue.components(separatedBy:CharacterSet(charactersIn:",\n")).map { $0.trimmingCharacters(in:.whitespaces) }.filter { !$0.isEmpty }
-        if !homes.contains(ssid) { homes.append(ssid) }
-        field.stringValue = homes.joined(separator:", ")
-    }
-    func updateHomeNetwork(_ network:NetworkObservation) {
-        guard tab == "Домашняя сеть" else { pendingHomeField = nil; return }
-        homeNetworkLabel?.stringValue = "Текущий Wi-Fi: \(network.ssid ?? "название недоступно")"
-        if let field = pendingHomeField, field.window === window, let ssid = network.ssid {
-            addHomeSSID(ssid,to:field); pendingHomeField = nil
-        }
-    }
+    func updateHomeNetwork(_ network:NetworkObservation) { homeNetworkLabel?.stringValue = homeNetworkDescription(network) }
     func eventsPage() {
         page.addArrangedSubview(label("[ 04 / EVENT LOG ]",size:11,color:Palette.red))
         page.addArrangedSubview(heading("Что произошло_"))
         let log = stack(spacing:12)
-        for event in status.events.isEmpty ? ["Событий пока нет."] : status.events {
-            let entry = label(event,size:11,color:Palette.dim); entry.isSelectable = true; log.addArrangedSubview(entry); entry.widthAnchor.constraint(equalTo:log.widthAnchor).isActive = true; log.addArrangedSubview(line())
-        }
-        let scroll = StackScroll(log); scroll.heightAnchor.constraint(equalToConstant:260).isActive = true; page.addArrangedSubview(scroll)
+        let entry = label(eventsDescription(),size:11,color:Palette.dim); entry.isSelectable = true
+        log.addArrangedSubview(entry); entry.widthAnchor.constraint(equalTo:log.widthAnchor).isActive = true; eventsLogField = entry
+        let scroll = StackScroll(log); scroll.heightAnchor.constraint(equalToConstant:260).isActive = true; page.addArrangedSubview(scroll); eventsScroll = scroll
         page.addArrangedSubview(ActionButton("Экспорт диагностики") { [weak self] in self?.exportDiagnostics() })
+    }
+    func eventsDescription() -> String {
+        let content = status.events.isEmpty ? "Событий пока нет." : status.events.joined(separator:"\n\n")
+        let error = [status.eventLogError,status.guardPersistenceError].compactMap { $0 }.map { "\n\nЖурнал: \($0)" }.joined()
+        return (serviceAvailable ? "" : "Служба недоступна · последние полученные данные\n\n") + content + error
+    }
+    func updateEvents() {
+        guard let field = eventsLogField, let scroll = eventsScroll else { return }
+        let text = eventsDescription(); guard field.stringValue != text else { return }
+        let oldOrigin = scroll.contentView.bounds.origin
+        field.stringValue = text; scroll.needsLayout = true; scroll.layoutSubtreeIfNeeded()
+        scroll.contentView.scroll(to:scroll.contentView.constrainBoundsRect(NSRect(origin:oldOrigin,size:scroll.contentView.bounds.size)).origin)
+        scroll.reflectScrolledClipView(scroll.contentView)
     }
     func buildStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength)
@@ -574,17 +656,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         place(label("HL100",size:10,color:Palette.dim),18,268,44); y += 38
         if style == .instrument { rule() }
         let stateTitle:String
-        if needsLocationPermission() { stateTitle = "Нужен доступ к Wi-Fi" }
-        else { switch status.phase {
+        switch displayPhase {
             case .home: stateTitle = "Дома"
-            case .connected: stateTitle = "Под защитой"
+            case .connected: stateTitle = status.routingMode == .rules ? "VPN по правилам" : "Под защитой"
             case .connecting: stateTitle = "Проверяем связь"
             case .recovering: stateTitle = "Восстановление"
             case .waiting: stateTitle = "Ждём сеть"
             case .off: stateTitle = "Выключено"
             case .setup: stateTitle = "Добавь профиль"
             case .error: stateTitle = "Нужно внимание"
-        } }
+        }
         let cardTop = y
         if style == .card {
             let card = NSView(); fill(card,color:Palette.ink); card.layer?.cornerRadius = 10
@@ -598,23 +679,23 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         if style == .instrument { paintHeading(title,title.stringValue) }
         else { title.font = NSFont.systemFont(ofSize:26,weight:.semibold) }
         place(title,32,heroX,heroWidth); y += 38
-        let network = label(needsLocationPermission() ? "Название Wi-Fi недоступно" : status.network,size:11,color:style == .card ? Palette.panel : Palette.dim)
+        let network = label(networkDescription(),size:11,color:style == .card ? Palette.panel : Palette.dim)
         network.maximumNumberOfLines = 1; network.lineBreakMode = .byTruncatingTail
         place(network,18,heroX,heroWidth); y += 24
-        let detail = label(status.phase == .home ? "Интернет через роутер" : status.phase == .connected ? "Интернет через VPN" : status.phase == .off ? "Автоматика приостановлена" : status.phase == .recovering ? "Прямой доступ закрыт" : "Состояние соединения",size:11,color:style == .card ? Palette.panel : status.phase == .connected ? Palette.green : Palette.dim)
+        let detail = label(menuConnectionDescription(),size:11,color:style == .card ? Palette.panel : displayPhase == .connected ? Palette.green : Palette.dim)
         place(detail,18,heroX,heroWidth); y = max(y+34,cardTop+(style == .card ? 124 : 0))
         for (index,mode) in [Mode.auto,.on,.off].enumerated() {
             let button = ActionButton(["Авто","Вкл.","Выкл."][index],primary:settings.mode == mode) { [weak self] in self?.setMode(mode) }
-            button.cornerRadius = style == .instrument ? 2 : 6; button.creamPrimary = style != .instrument
+            button.cornerRadius = style == .instrument ? 2 : 6; button.creamPrimary = style != .instrument; button.tracksSelection = true
             place(button,34,inset+CGFloat(index)*inner/3,inner/3)
         }
         y += 52
         if style == .instrument {
             rule()
-            let check = status.verifiedAt.map { date -> String in let formatter = DateFormatter(); formatter.dateFormat = "HH:mm:ss"; return "HTTPS · " + formatter.string(from:date) } ?? (status.phase == .home ? "VPN не требуется" : "Не подтверждена")
+            let check = verificationDescription()
             place(label("Проверка",size:10,color:Palette.dim),18,20,92); place(label(check,size:10),18,115,197); y += 27
             place(label("Прямой доступ",size:10,color:Palette.dim),18,20,118)
-            place(label(status.guardActive ? "закрыт" : "разрешён",size:10),18,180,132); y += 31; rule()
+            place(label(directAccessDescription(),size:10),28,144,168); y += 37; rule()
         }
         place(label("ПРОФИЛИ / \(String(format:"%02d",settings.profiles.count))",size:10,color:Palette.dim),16); y += 22
         let currentID = status.profileID ?? settings.selectedID ?? settings.profiles.first?.id
@@ -624,8 +705,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
             let selected = profile.id == currentID
             let button = ActionButton(profile.name,primary:selected) { [weak self] in self?.requestProfileSwitch(profile) }
             button.rowStyle = true; button.profileSubtitle = profile.id == settings.primaryProfileID ? "Основной · AmneziaWG" : "AmneziaWG"; button.profileMark = selected ? "✓" : String(format:"%02d",index+1)
-            button.profileState = selected ? (status.phase == .connected ? "активен" : status.phase == .home || status.phase == .off ? "готов" : "проверка") : "резерв"
-            button.toolTip = profile.name; place(button,50); y += 50
+            button.profileState = selected ? selectedProfileState() : "резерв"
+            button.toolTip = profile.name; button.setAccessibilityLabel(profile.name); button.tracksSelection = true; place(button,50); y += 50
         }
         if settings.profiles.isEmpty { row("+ Добавить профиль…") { [weak self] in self?.importProfile() } }
         else if style == .card || settings.profiles.count > 3 { row("Все профили…") { [weak self] in self?.tab = "Профили"; self?.openWindow() } }
@@ -633,7 +714,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         row("Восстановить обычный интернет") { [weak self] in self?.emergencyRestore() }
         let check = ActionButton(checkingConnection ? "Проверяем HTTPS…" : "Проверить связь",primary:style == .calm) { [weak self] in self?.command("check") }
         check.cornerRadius = style == .instrument ? 2 : 7; check.isEnabled = serviceAvailable && !checkingConnection; place(check,36,20,246)
-        let next = ActionButton("→") { [weak self] in self?.command("next") }; next.toolTip = "Следующий профиль"; next.isEnabled = serviceAvailable && settings.profiles.count > 1; next.cornerRadius = check.cornerRadius; place(next,36,274,38); y += 50
+        let next = ActionButton("→") { [weak self] in self?.command("next") }; next.toolTip = "Следующий профиль"; next.setAccessibilityLabel("Следующий профиль"); next.isEnabled = serviceAvailable && settings.profiles.count > 1; next.cornerRadius = check.cornerRadius; place(next,36,274,38); y += 50
         if needsLocationPermission() { row("Разрешить определение Wi-Fi…") { [weak self] in self?.observer.requestPermission() } }
         if let release = updater.candidate {
             let update = ActionButton("● Обновить до \(release.version)",primary:true) { [weak self] in self?.activateUpdate() }
@@ -649,7 +730,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         view.frame.size.height = y; return view
     }
     func menuRevision() -> String {
-        ([settings.mode.rawValue,settings.routing.mode.rawValue,status.phase.rawValue,switchingProfileName ?? "",connectionDescription(),status.network,status.profileID ?? "",settings.selectedID ?? "",String(status.guardActive),String(serviceAvailable),String(checkingConnection),String(updater.candidate?.build ?? 0),menuAppearance.rawValue,status.verifiedAt.map { String($0.timeIntervalSince1970) } ?? ""] + settings.profiles.map { $0.id + $0.name }).joined(separator:"\u{1f}")
+        ([settings.mode.rawValue,settings.routing.mode.rawValue,displayPhase.rawValue,switchingProfileName ?? "",connectionDescription(),networkDescription(),status.profileID ?? "",settings.selectedID ?? "",settings.primaryProfileID ?? "",directAccessDescription(),verificationDescription(),menuConnectionDescription(),String(serviceAvailable),String(checkingConnection),String(updater.candidate?.build ?? 0),menuAppearance.rawValue] + settings.profiles.map { $0.id + $0.name }).joined(separator:"\u{1f}")
     }
     func refreshOpenMenu() {
         guard popover.isShown, renderedMenuRevision != menuRevision() else { return }
@@ -689,45 +770,112 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         let network = observer.snapshot()
         return network.available && network.ssid == nil
     }
-    func connectionDescription() -> String {
-        if let name = switchingProfileName { return "Переключаемся на «\(name)». Дождись завершения подключения и проверки связи." }
-        return needsLocationPermission() ? "Разреши геолокацию для определения домашнего Wi-Fi. Пока сеть не определена, VPN остаётся включён." : status.message
+    // Only the helper can confirm the applied routing policy. The local settings
+    // describe the user's intention, which may not have been applied yet.
+    var displayPhase: Phase {
+        if !serviceAvailable { return settings.profiles.isEmpty && (settingsReadError == nil || setup.loadingKeychain) ? .setup : .error }
+        if status.mode != settings.mode { return .connecting }
+        if status.phase == .connected && (!status.guardActive || status.verifiedAt == nil || status.routingMode == nil) { return .error }
+        return status.phase
     }
-    func titleForStatus() -> String { if switchingProfileName != nil { return "Переключаем профиль_" }; switch status.phase { case .setup:return "Начнём с профиля_"; case .home:return "Ты дома_"; case .connecting:return "Проверяем связь_"; case .connected:return "Под защитой_"; case .waiting:return "Ждём сеть_"; case .recovering:return "Восстанавливаем_"; case .off:return "Выключено вручную_"; case .error:return "Нужно внимание_" } }
+    func networkDescription() -> String {
+        if serviceAvailable { return status.network }
+        let observed = observer.snapshot()
+        return observed.ssid ?? (observed.available ? "Имя сети недоступно" : "Сеть не подтверждена")
+    }
+    func profileDescription() -> String {
+        if serviceAvailable, let name = status.profileName { return name }
+        return selectedProfile().map { "\($0.name) (выбран)" } ?? "не выбран"
+    }
+    func connectionDescription() -> String {
+        if !serviceAvailable { return status.message }
+        if let name = switchingProfileName { return "Переключаемся на «\(name)». Дождись завершения подключения и проверки связи." }
+        let description: String
+        if status.mode != settings.mode { description = "Служба ещё не подтвердила выбранный режим." }
+        else if status.phase == .connected && displayPhase != .connected { description = "VPN или правила защиты не подтверждены службой. Проверь связь и версию VPN-службы." }
+        else if displayPhase == .connected {
+            let confirmed = status.routingMode == .rules ? "Через VPN — выбранные направления. Остальное напрямую." : "VPN подключён · проверен полный туннель."
+            description = status.routingMode != settings.routing.mode ? confirmed + " Новый режим ещё не подтверждён." : confirmed
+        }
+        else { description = status.message }
+        return needsLocationPermission() ? description + " Имя Wi-Fi недоступно: домашняя сеть не подтверждена. Для «Авто» проверь геолокацию." : description
+    }
+    func menuConnectionDescription() -> String {
+        if !serviceAvailable { return displayPhase == .setup ? "VPN ещё не настроен" : "Нет ответа VPN-службы" }
+        switch displayPhase {
+        case .home: return "Интернет через роутер"
+        case .connected: return status.routingMode == .rules ? "По правилам; остальное прямо" : "Весь интернет через VPN"
+        case .off: return "Автоматика приостановлена"
+        case .recovering,.waiting,.connecting: return status.guardActive ? "Блокировка включена" : "Защита не подтверждена"
+        case .error: return "Защита не подтверждена"
+        case .setup: return "VPN ещё не настроен"
+        }
+    }
+    func titleForStatus() -> String {
+        if serviceAvailable && switchingProfileName != nil { return "Переключаем профиль_" }
+        switch displayPhase {
+        case .setup:return "Начнём с профиля_"
+        case .home:return "Ты дома_"
+        case .connecting:return "Проверяем связь_"
+        case .connected:return status.routingMode == .rules ? "VPN по правилам_" : "Под защитой_"
+        case .waiting:return "Ждём сеть_"
+        case .recovering:return "Восстанавливаем_"
+        case .off:return "Выключено вручную_"
+        case .error:return "Нужно внимание_"
+        }
+    }
     func verificationDescription() -> String {
-        if checkingConnection { return "Проверяем HTTPS через VPN…" }
-        if status.phase == .home { return "VPN не требуется" }
-        if let date = status.verifiedAt {
+        if !serviceAvailable { return "Нет ответа службы" }
+        if checkingConnection { return "Проверяем HTTPS…" }
+        if displayPhase == .home { return "VPN не требуется" }
+        if displayPhase == .off { return "VPN выключен" }
+        if displayPhase == .connected, let date = status.verifiedAt {
             let formatter = DateFormatter(); formatter.dateFormat = "HH:mm:ss"
             return "HTTPS · " + formatter.string(from:date)
         }
         return "Не подтверждена"
     }
-    func guardDescription() -> String { if !serviceAvailable { return FileManager.default.fileExists(atPath:"/Library/LaunchDaemons/ru.hl100.autoturn.helper.plist") ? "Состояние службы и блокировки не подтверждено" : "VPN-служба ещё не установлена; интернет не изменён" }; return status.guardActive && settings.routing.mode == .rules ? "Прямой доступ по правилам; выбранные сервисы защищены" : status.guardActive ? "Прямой трафик заблокирован" : "Блокировка прямого доступа выключена" }
+    func directAccessDescription() -> String {
+        guard serviceAvailable else { return "Не подтверждён" }
+        if status.guardActive {
+            if status.routingMode == .all && displayPhase == .connected { return "Заблокирован" }
+            if status.routingMode == .rules && displayPhase == .connected { return "Вне VPN-правил" }
+            return "Вкл.; режим неизвестен"
+        }
+        if [.home,.off,.setup].contains(displayPhase) { return "Разрешён" }
+        return "Не подтверждён"
+    }
+    func guardColor() -> NSColor { serviceAvailable && status.guardActive && displayPhase == .connected ? Palette.green : Palette.dim }
+    func selectedProfileState() -> String {
+        if displayPhase == .connected { return "активен" }
+        if displayPhase == .home || displayPhase == .off { return "готов" }
+        return serviceAvailable && displayPhase != .error ? "проверка" : "выбран"
+    }
     func selectedProfile() -> Profile? { settings.profiles.first { $0.id == settings.selectedID } ?? settings.profiles.first }
     func updateStatus() {
         if !preview { observer.setAutomationActive(settingsReadError == nil && settings.mode == .auto && !settings.homeSSIDs.isEmpty && !settings.profiles.isEmpty) }
-        let revision = menuRevision() + consoleAppearance.rawValue + (status.profileName ?? "") + status.events.suffix(2).joined(separator:"\n")
+        updateEvents()
+        let revision = menuRevision() + consoleAppearance.rawValue + profileDescription() + status.events.suffix(2).joined(separator:"\n")
         guard renderedStatusRevision != revision else { return }
         renderedStatusRevision = revision
-        if let title = connectionTitle { paintHeading(title,titleForStatus()); if consoleAppearance == .contrast { title.textColor = Palette.bg; title.attributedStringValue = NSAttributedString(string:titleForStatus(),attributes:[.font:title.font!,.foregroundColor:Palette.bg]) } }; connectionMessage?.stringValue = connectionDescription(); connectionNetwork?.stringValue = status.network; connectionProfile?.stringValue = status.profileName ?? selectedProfile()?.name ?? "не выбран"; connectionGuard?.stringValue = status.guardActive ? (settings.routing.mode == .rules ? "По правилам" : "Заблокирован") : "Разрешён"; connectionCheckField?.stringValue = verificationDescription(); connectionGuard?.textColor = status.guardActive ? Palette.green : Palette.dim
+        if let title = connectionTitle { paintHeading(title,titleForStatus()); if consoleAppearance == .contrast { title.textColor = Palette.bg; title.attributedStringValue = NSAttributedString(string:titleForStatus(),attributes:[.font:title.font!,.foregroundColor:Palette.bg]) } }; connectionMessage?.stringValue = connectionDescription(); connectionNetwork?.stringValue = networkDescription(); connectionProfile?.stringValue = profileDescription(); connectionGuard?.stringValue = directAccessDescription(); connectionCheckField?.stringValue = verificationDescription(); connectionGuard?.textColor = guardColor()
         for (profile,button) in consoleProfileButtons {
             button.primary = profile.id == (status.profileID ?? settings.selectedID)
-            button.profileState = button.primary ? (status.phase == .connected ? "активен" : status.phase == .home || status.phase == .off ? "готов" : "проверка") : "резерв"
+            button.profileState = button.primary ? selectedProfileState() : "резерв"
             button.needsDisplay = true
         }
         consoleEventsField?.stringValue = status.events.suffix(2).joined(separator:"\n")
         let modeName = settings.mode == .auto ? "АВТО" : settings.mode == .on ? "ВРУЧНУЮ" : "ВЫКЛЮЧЕНО"
         let phaseNames: [Phase:String] = [.setup:"НАСТРОЙКА",.home:"ДОМА",.connecting:"ПОДКЛЮЧЕНИЕ",.connected:"ПРОВЕРЕНО",.waiting:"ОЖИДАНИЕ",.recovering:"РЕЗЕРВ",.off:"ПАУЗА",.error:"ОШИБКА"]
-        footer?.stringValue = "\(modeName) / \(phaseNames[status.phase] ?? "")"
-        let icon = StatusIcon.state(status.phase,missingLocation:needsLocationPermission()).image
+        footer?.stringValue = "\(modeName) / \(phaseNames[displayPhase] ?? "")"
+        let icon = StatusIcon.state(displayPhase,missingLocation:false).image
         if statusItem.button?.image !== icon { statusItem.button?.image = icon }
         statusItem.button?.title = ""; statusItem.button?.toolTip = "AutoTurn · \(connectionDescription())"
         refreshOpenMenu()
         if observeLiveNetwork && observedRevision != menuRevision() {
             observedRevision = menuRevision()
             let network = observer.snapshot()
-            let home = network.ssid.map { settings.homeSSIDs.contains($0) } ?? false
+            let home = Policy.isHome(network.ssid,homes:settings.homeSSIDs)
             print("OBSERVE \(ISO8601DateFormatter().string(from:Date())) mode=\(settings.mode.rawValue) phase=\(status.phase.rawValue) guard=\(status.guardActive) physicalAvailable=\(network.available) ssidKnown=\(network.ssid != nil) home=\(home) menuOpen=\(popover.isShown)")
             fflush(stdout)
         }
@@ -750,7 +898,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
     }
     func accept(_ result: Result<RPCResponse,Error>, quiet: Bool = false) {
         setup.serviceChecked = true
-        switch result { case .success(let response):serviceAvailable = true; status = response.status; if !response.ok && !quiet { showError(AppError.message(response.error ?? "Ошибка службы")) }; case .failure(let error):serviceAvailable = false; status.phase = .setup; status.message = FileManager.default.fileExists(atPath:"/Library/LaunchDaemons/ru.hl100.autoturn.helper.plist") ? "Служба недоступна. Её состояние и блокировку сейчас подтвердить нельзя." : "Импортируй AmneziaWG .conf и установи VPN-службу"; if !quiet { showError(error) } }
+        switch result {
+        case .success(let response):
+            serviceAvailable = true; status = response.status
+            if !response.ok && !quiet { showError(AppError.message(response.error ?? "Ошибка службы")) }
+        case .failure(let error):
+            serviceAvailable = false; status.phase = .error; status.guardActive = false; status.verifiedAt = nil; status.routingMode = nil
+            status.profileID = nil; status.profileName = nil; status.tunnel = nil; status.network = "Сеть не подтверждена"
+            status.message = FileManager.default.fileExists(atPath:"/Library/LaunchDaemons/ru.hl100.autoturn.helper.plist") ? "Служба недоступна. Её состояние и блокировку сейчас подтвердить нельзя." : "VPN-служба недоступна. Импортируй профиль и установи VPN-службу."
+            if !quiet { showError(error) }
+        }
         if !busy && [.connected,.off,.home,.error,.setup,.waiting].contains(status.phase) { switchingProfileName = nil }
         if !busy, status.phase == .connected, let id = status.profileID, settings.profiles.contains(where:{ $0.id == id }) { settings.selectedID = id }
         updateStatus()
@@ -766,7 +923,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         busy = true
         client.send(RPCRequest(command:"recover",settings:nil,network:nil)) { [weak self] result in
             guard let self = self else { return }; self.busy = false; self.accept(result,quiet:true); self.buildPage()
-            if case .success(let response) = result, response.ok { self.recoveringNetwork = false; self.info("Настройки VPN сняты. Автоматика выключена; профили и маршруты сохранены. Интернет работает через твою обычную сеть.") }
+            if case .success(let response) = result, response.ok { self.recoveringNetwork = false; self.info("Настройки VPN сняты. Автоматика выключена; профили и маршруты сохранены. Прямой доступ разрешён — проверь обычное подключение.") }
             else { self.emergencyRestoreWithAdministrator() }
         }
     }
@@ -841,17 +998,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         if !busy { switchingProfileName = nil }
         updateStatus()
     }
-    func persistAndConfigure(allowRouteChanges: Bool = false) {
-        do { try saveSettings(allowRouteChanges:allowRouteChanges) } catch { showError(error); return }
+    @discardableResult func persistAndConfigure(allowRouteChanges: Bool = false) -> Bool {
+        do { try saveSettings(allowRouteChanges:allowRouteChanges) } catch { showError(error); return false }
         buildPage()
-        guard serviceAvailable else { return }
-        guard status.dnsProtocol == 1 else { installService(); return }; busy = true
+        guard serviceAvailable else { return true }
+        guard status.dnsProtocol == 1 else { installService(); return true }; busy = true
         configurationRevision += 1
         let revision = configurationRevision
         client.send(RPCRequest(command:"configure",settings:settings,network:observer.snapshot())) { [weak self] result in
             guard let self = self, revision == self.configurationRevision else { return }
             self.recordConfiguredInstance(result); self.busy = false; self.accept(result); self.observer.report()
         }
+        return true
     }
     func setMode(_ mode: Mode) {
         if mode == .off && !liveNetworkTest && !confirm("Отключить VPN?",detail:"Вне дома интернет сможет идти напрямую. Автоматика будет выключена до возврата в Авто.") { return }
@@ -861,6 +1019,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
             do { settings.routing = try Storage.routingStore.load(fallback:baseline); persistedRouting = settings.routing }
             catch { showError(error); return }
         }
+        if mode == .auto && !preview { UserDefaults.standard.removeObject(forKey:"setup.locationSkipped") }
         settings.mode = mode
         if mode != .off && serviceAvailable && status.dnsProtocol != 1 { persistAndConfigure(); return }
         buildPage(); refreshOpenMenu()
@@ -907,7 +1066,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
     }
     func removeProfile(_ profile: Profile) { guard confirm("Удалить \(profile.name)?",detail:"Профиль будет удалён из Keychain приложения.") else { return }; settings.profiles.removeAll { $0.id == profile.id }; if settings.selectedID == profile.id { settings.selectedID = settings.profiles.first?.id }; if settings.primaryID == profile.id { settings.primaryID = settings.profiles.first?.id }; if settings.profiles.isEmpty { settings.mode = .off }; persistAndConfigure() }
     @objc func toggleLogin(_ sender: NSButton) { do { try Storage.setLaunchAtLogin(sender.state == .on); settings.launchAtLogin = sender.state == .on; try saveSettings() } catch { sender.state = settings.launchAtLogin ? .on : .off; showError(error) } }
-    @objc func woke() { observer.report(); refresh(); checkAutomaticUpdates(); checkRoutingUpdates() }
+    @objc func woke() { observer.networkChanged(); refresh(); checkAutomaticUpdates(); checkRoutingUpdates() }
     func installService(automatic: Bool = false) {
         guard !busy, !setup.installingService else { return }
         guard !settings.profiles.isEmpty else { tab = "Профили"; openWindow(); return }
@@ -1034,13 +1193,31 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
             let architecture = "x86_64"
             #endif
             let network = self.observer.snapshot()
-            let home = network.ssid.map { self.settings.homeSSIDs.contains($0) } ?? false
+            let home = Policy.isHome(network.ssid,homes:self.settings.homeSSIDs)
             let status = self.status
-            let text = "AutoTurn \(Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") ?? "unknown") build=\(Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") ?? "unknown")\n\(ProcessInfo.processInfo.operatingSystemVersionString) architecture=\(architecture)\n\(ISO8601DateFormatter().string(from:Date()))\n\(serviceNote)\nphase=\(status.phase.rawValue) appMode=\(self.settings.mode.rawValue) serviceMode=\(status.mode.rawValue) guard=\(status.guardActive)\nmessage=\(status.message)\navailable=\(network.available) ssidKnown=\(network.ssid != nil) home=\(home) locationPermissionMissing=\(self.observer.locationPermissionMissing)\neventLogError=\(status.eventLogError ?? "none")\n" + status.events.joined(separator:"\n")
+            let text = "AutoTurn \(Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") ?? "unknown") build=\(Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") ?? "unknown")\n\(ProcessInfo.processInfo.operatingSystemVersionString) architecture=\(architecture)\n\(ISO8601DateFormatter().string(from:Date()))\n\(serviceNote)\nphase=\(status.phase.rawValue) appMode=\(self.settings.mode.rawValue) serviceMode=\(status.mode.rawValue) guard=\(serviceNote == "service=available" ? String(status.guardActive) : "unknown") confirmedRouting=\(serviceNote == "service=available" ? status.routingMode?.rawValue ?? "unknown" : "unknown")\nmessage=\(status.message)\navailable=\(network.available) ssidKnown=\(network.ssid != nil) home=\(home) locationPermissionMissing=\(self.observer.locationPermissionMissing)\neventLogError=\(status.eventLogError ?? "none")\nguardPersistenceError=\(status.guardPersistenceError ?? "none")\n" + status.events.joined(separator:"\n")
             do { try text.write(to:url,atomically:true,encoding:.utf8) } catch { self.showError(error) }
         }
     }
-    func quit() { guard confirm("Отключить VPN и завершить?",detail:"Вне дома будет разрешён прямой интернет. Закрытие одного пульта не отключает VPN.") else { return }; if serviceAvailable { busy = true; client.send(RPCRequest(command:"stop",settings:nil,network:nil)) { result in self.busy = false; switch result { case .success(let response) where response.ok: NSApp.terminate(nil); default:self.accept(result); self.info("Не удалось подтвердить остановку службы. AutoTurn остаётся открыт.") } } } else { NSApp.terminate(nil) } }
+    func quit() {
+        if !serviceAvailable {
+            let helperInstalled = FileManager.default.fileExists(atPath:"/Library/LaunchDaemons/ru.hl100.autoturn.helper.plist")
+            if helperInstalled {
+                guard confirm("Завершить без подтверждения отключения VPN?",detail:"VPN-служба недоступна. Блокировка может остаться включённой. Отмени завершение и попробуй «Восстановить обычный интернет», если нужно снять блокировку.") else { return }
+            } else {
+                guard confirm("Завершить AutoTurn?",detail:"Состояние VPN-службы не подтверждено.") else { return }
+            }
+            NSApp.terminate(nil); return
+        }
+        guard confirm("Отключить VPN и завершить?",detail:"После подтверждённого отключения VPN прямой доступ будет разрешён. Закрытие одного пульта не отключает VPN.") else { return }
+        busy = true; client.send(RPCRequest(command:"stop",settings:nil,network:nil)) { result in
+            self.busy = false
+            switch result {
+            case .success(let response) where response.ok && response.status.phase == .off && !response.status.guardActive: NSApp.terminate(nil)
+            default:self.accept(result); self.info("Не удалось подтвердить отключение VPN. AutoTurn остаётся открыт.")
+            }
+        }
+    }
     func windowShouldClose(_ sender:NSWindow) -> Bool {
         if sender === setup.window { setup.reviewing = false; setup.automation.deferred = true }
         sender.orderOut(nil); return false
@@ -1060,7 +1237,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
             if Date().timeIntervalSince(started) > 35 { self.finishLiveNetworkTest("Home Wi-Fi or service not available; check location permission"); return }
             guard self.serviceAvailable, !self.busy, !self.polling, let ssid = self.observer.snapshot().ssid else { return }
             self.testTimer?.invalidate()
-            if !self.settings.homeSSIDs.contains(ssid) { self.settings.homeSSIDs.append(ssid); report("Added current Wi-Fi to home networks for the requested home test") }
+            if !Policy.isHome(ssid,homes:self.settings.homeSSIDs) { self.settings.homeSSIDs.append(ssid); report("Added current Wi-Fi to home networks for the requested home test") }
             if self.settings.profiles.isEmpty, let index = CommandLine.arguments.firstIndex(of:"--live-network-test"), index+1 < CommandLine.arguments.count {
                 do { var profile = try Profile.parse(String(contentsOfFile:CommandLine.arguments[index+1],encoding:.utf8),name:"MacBook"); profile.resolvedIP = try Storage.resolve(profile.endpointHost); self.settings.profiles = [profile]; self.settings.selectedID = profile.id } catch { self.finishLiveNetworkTest(error.localizedDescription); return }
             }
@@ -1164,6 +1341,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         _ = windowShouldClose(setup.window!)
         require(!setup.reviewing && setup.window?.isVisible == false,"Window close left manual review active")
         setupTestReadiness = nil; setup.automation = SetupAutomation()
+        require(!SetupReadiness.requiresLocation(mode:.off,skipped:false) && !SetupReadiness.requiresLocation(mode:.on,skipped:false) && SetupReadiness.requiresLocation(mode:.auto,skipped:false) && !SetupReadiness.requiresLocation(mode:.auto,skipped:true),"Manual/wired setup unnecessarily requires location, or Auto did not opt in")
         var setupPolicy = SetupReadiness()
         require(!SetupAssistantState.shouldOffer(setupPolicy,newBuild:false,loadingKeychain:true,serviceChecked:false),"Routine launch opened permissions while cached profiles were still loading")
         require(!SetupAssistantState.shouldOffer(setupPolicy,newBuild:true,loadingKeychain:true,serviceChecked:false),"Update opened a permission step before checking existing access")
@@ -1193,6 +1371,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
                 require(frame.minY >= -1 && frame.maxY <= panel.contentView!.bounds.height+1 && frame.maxX <= 581,"Setup action clipped at stage \(stage.rawValue)")
             }
             if stage == .notifications { require(buttons(panel.contentView!).contains { $0.title == "Продолжить без уведомлений" },"Optional notification skip missing") }
+            if stage == .location { require(buttons(panel.contentView!).contains { $0.title == "Продолжить без домашнего Wi-Fi" },"Optional home Wi-Fi skip missing") }
             if let directory = ProcessInfo.processInfo.environment["AT_SETUP_PREVIEW_DIRECTORY"], let view = panel.contentView,
                let bitmap = view.bitmapImageRepForCachingDisplay(in:view.bounds) {
                 view.cacheDisplay(in:view.bounds,to:bitmap)
@@ -1240,8 +1419,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
             let mark = menu.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == "HL100" }
             require(mark != nil && mark!.frame.width >= mark!.intrinsicContentSize.width,"HL100 label clipped")
         }
+        tab = "Профили"; buildPage(); window.contentView?.layoutSubtreeIfNeeded()
+        let ups = buttons(body).filter { $0.title == "↑" }, downs = buttons(body).filter { $0.title == "↓" }
+        require(!ups.isEmpty && !ups.first!.isEnabled && !downs.last!.isEnabled && ups.first!.accessibilityLabel()?.contains("Переместить") == true,"Profile reorder edges or accessible purpose missing")
         checkingConnection = true
-        tab = "Соединение"; buildPage()
+        settings.mode = .auto; tab = "Соединение"; buildPage()
+        require(buttons(body).first { $0.title == "Авто" }?.accessibilityValue() as? String == "Выбрано","Chosen mode missing accessible selection state")
         require(buttons(body).contains { $0.title == "Проверяем HTTPS…" && !$0.isEnabled },"console check must show progress and prevent repeats")
         for appearance in MenuAppearance.allCases {
             testMenuAppearance = appearance
@@ -1309,11 +1492,60 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         updater.candidate = nil
         tab = "Домашняя сеть"; buildPage(); window.contentView?.layoutSubtreeIfNeeded()
         let homeField = page.arrangedSubviews.compactMap { $0 as? NSTextField }.first { $0.placeholderString != nil }!
-        homeField.stringValue = "ExistingHome"; pendingHomeField = homeField
+        let existingHomes = ["ExistingHome", " Дом ", "Дом,5G"]
+        homeDraft = TrustedSSIDList(existingHomes); refreshHomeRows()
+        require(homeDraft?.names == existingHomes,"Existing home networks were re-parsed or rewritten")
+        homeField.stringValue = "Дом,5G"
+        require(addHomeSSID(homeField.stringValue) && homeDraft?.names.count == 3,"Duplicate literal SSID was not ignored")
+        require(addHomeSSID("  spaced  ") && homeDraft?.names.last == "  spaced  ","SSID leading/trailing whitespace was lost")
+        require(!addHomeSSID("") && !addHomeSSID(String(repeating:"é",count:17)),"Invalid home SSID passed byte-limit validation")
+        require(!Policy.isHome("5G",homes:homeDraft!.names) && Policy.isHome("Дом,5G",homes:homeDraft!.names),"Comma-containing SSID granted trust to a different Wi-Fi")
+        require(!Policy.isHome("Дом",homes:homeDraft!.names),"Whitespace is not literal in trusted SSID")
+        require(addHomeSSID("é") && addHomeSSID("e\u{301}") && homeDraft?.names.count == 6,"Canonically equivalent SSIDs were silently merged")
+        require(!Policy.isHome("e\u{301}",homes:["é"]),"Canonically distinct network was granted trust")
+        var full = TrustedSSIDList((1...32).map { "Home-\($0)" })
+        do { try full.add("Overflow"); require(false,"Trusted SSID list allowed more than 32 names") } catch {}
+        let encodedHomes = try! JSONEncoder().encode(homeDraft!.names)
+        require((try! JSONDecoder().decode([String].self,from:encodedHomes)).map { Array($0.utf8) } == homeDraft!.names.map { Array($0.utf8) },"SSID round-trip changed bytes")
         updateHomeNetwork(NetworkObservation(available:true,interface:"en0",ssid:"SecondHome",gateway:"192.0.2.1"))
-        require(homeField.stringValue == "ExistingHome, SecondHome" && pendingHomeField == nil,"home network not filled after permission")
-        addHomeSSID("SecondHome",to:homeField); require(homeField.stringValue == "ExistingHome, SecondHome","duplicate home network")
         require(homeNetworkLabel?.stringValue == "Текущий Wi-Fi: SecondHome","home label not updated live")
+        updateHomeNetwork(NetworkObservation(available:true,interface:"en0",ssid:nil,gateway:"192.0.2.1"))
+        require(homeNetworkLabel?.stringValue.contains("недоступно") == true && !Policy.isHome(nil,homes:homeDraft!.names),"Unknown network was treated as home")
+        homeDraft = nil
+        serviceAvailable = true; settings.mode = .auto; status.mode = .auto; status.phase = .connected; status.guardActive = true; status.verifiedAt = Date(); status.routingMode = .all
+        let before = settings.routing.mode; settings.routing.mode = .rules
+        require(displayPhase == .connected && directAccessDescription() == "Заблокирован" && connectionDescription().contains("Новый режим"),"Pending rule change misrepresented applied full-tunnel mode")
+        status.routingMode = .rules
+        require(titleForStatus().contains("VPN по правилам") && directAccessDescription() == "Вне VPN-правил" && connectionDescription().contains("Остальное напрямую"),"Confirmed split tunnel claimed full protection")
+        for appearance in MenuAppearance.allCases {
+            testMenuAppearance = appearance
+            let visible = menuView().subviews.compactMap { $0 as? NSTextField }.map(\.stringValue)
+            require(visible.contains("По правилам; остальное прямо") && !visible.contains("Весь интернет через VPN"),"Split routing misrepresented in \(appearance.rawValue) menu")
+        }
+        testMenuAppearance = nil
+        status.phase = .recovering; status.routingMode = nil; status.verifiedAt = nil
+        require(menuConnectionDescription() == "Блокировка включена" && directAccessDescription() == "Вкл.; режим неизвестен","Recovery implied confirmed routing")
+        status.phase = .connected; status.routingMode = .all; status.verifiedAt = Date()
+        accept(.failure(AppError.message("Simulated IPC unavailable")),quiet:true)
+        require(!serviceAvailable && status.verifiedAt == nil && status.routingMode == nil && displayPhase != .connected && directAccessDescription() == "Не подтверждён" && verificationDescription() == "Нет ответа службы","IPC loss exposed stale protection or direct-access claim")
+        for appearance in MenuAppearance.allCases {
+            testMenuAppearance = appearance
+            let visible = menuView().subviews.compactMap { $0 as? NSTextField }.map(\.stringValue)
+            require(!visible.contains("Под защитой") && !visible.contains("Весь интернет через VPN") && !visible.contains("Заблокирован"),"Stale protection shown in \(appearance.rawValue) menu")
+        }
+        testMenuAppearance = nil; settings.routing.mode = before
+        serviceAvailable = true; status.phase = .off; status.mode = .off; settings.mode = .off; status.guardActive = false
+        require(directAccessDescription() == "Разрешён" && verificationDescription() == "VPN выключен","Confirmed Off not displayed as direct access")
+        settings.mode = .auto; status.mode = .auto; status.phase = .home
+        tab = "События"; status.events = (1...40).map { "Событие \($0)" }; buildPage(); window.contentView?.layoutSubtreeIfNeeded()
+        let eventField = eventsLogField!, eventScroll = eventsScroll!
+        eventScroll.contentView.scroll(to:NSPoint(x:0,y:30)); let origin = eventScroll.contentView.bounds.origin
+        status.events.append("Новое событие"); updateStatus()
+        require(eventsLogField === eventField && eventsLogField!.stringValue.contains("Новое событие"),"Event view reconstructs or fails live update")
+        require(eventScroll.contentView.bounds.origin == origin,"Event view lost scroll position")
+        status.guardPersistenceError = "Тестовая ошибка записи журнала"; updateStatus()
+        require(eventsLogField?.stringValue.contains("Тестовая ошибка записи журнала") == true,"Guard persistence failure was hidden in Events")
+        status.guardPersistenceError = nil; status.events = []; serviceAvailable = false; tab = "Домашняя сеть"; buildPage()
         let pasteboard = NSPasteboard.withUniqueName(); defer { pasteboard.releaseGlobally() }
         pasteboard.writeObjects([URL(fileURLWithPath:"/tmp/test.conf") as NSURL,URL(fileURLWithPath:"/tmp/unrelated.txt") as NSURL])
         let surface = window.contentView as! ConsoleSurface
@@ -1332,10 +1564,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         legacyDrop.declareTypes([ProfileDropView.legacyFiles],owner:nil)
         legacyDrop.setPropertyList(["/tmp/legacy.CONF"],forType:ProfileDropView.legacyFiles)
         require(surface.files(legacyDrop).map(\.lastPathComponent) == ["legacy.CONF"],"Legacy Finder file drop was ignored")
-        settings.profiles = []; status.phase = .home; status.message = "Домашняя сеть · через роутер"
+        settings.profiles = []; serviceAvailable = true; status.phase = .home; status.message = "Домашняя сеть · через роутер"; status.mode = .auto; settings.mode = .auto
         togglePopover(); require(popover.isShown,"popover did not open")
         let previousView = popover.contentViewController!.view
-        status.phase = .connected; status.message = "VPN подключён · трафик проверен"; status.guardActive = true
+        status.phase = .connected; status.message = "VPN подключён · трафик проверен"; status.guardActive = true; status.verifiedAt = Date(); status.routingMode = .all
         updateStatus()
         require(popover.isShown && popover.contentViewController!.view !== previousView,"open menu did not refresh in place")
         require(popover.window.styleMask.contains(.nonactivatingPanel),"menu must not activate another Space")
@@ -1346,7 +1578,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         anchorWindow.setFrameOrigin(NSPoint(x:anchorFrame.minX,y:anchorFrame.minY+60))
         require(popover.window.frame == fixedFrame && popover.isShown,"menu followed auto-hiding status-bar anchor")
         // A live status refresh must keep the menu's screen anchor, too.
-        status.message += " · обновлено"; updateStatus()
+        status.network += " · обновлено"; updateStatus()
         require(popover.window.frame.maxY == fixedFrame.maxY && popover.window.frame.maxX == fixedFrame.maxX,"live refresh moved floating menu")
         anchorWindow.setFrame(anchorFrame,display:false)
         let unchangedView = popover.contentViewController!.view; updateStatus()
@@ -1368,7 +1600,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         // application. Only OS permission/installation side effects are replaced.
         for mode in Mode.allCases {
             settings.mode = mode; busy = false; setup.automation = SetupAutomation()
-            var readiness = SetupReadiness(); readiness.keychainReady = true; readiness.profileReady = true; readiness.locationGranted = true; readiness.notifications = .allowed
+            var readiness = SetupReadiness(); readiness.keychainReady = true; readiness.profileReady = true; readiness.locationRequired = SetupReadiness.requiresLocation(mode:mode,skipped:false); readiness.locationGranted = mode == .auto; readiness.notifications = .allowed
             setupTestReadiness = readiness
             var calls: [SetupAutomaticAction] = []
             setupTestActionRunner = { action in calls.append(action); self.busy = true }
@@ -1380,30 +1612,32 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
             auditSetup()
             require(calls == [.service] && settings.mode == mode,"Installer completion repeated a prompt or changed Off/Auto/On")
         }
-        settings.mode = .off; busy = false; setup.automation = SetupAutomation()
+        settings.mode = .auto; busy = false; setup.automation = SetupAutomation()
         var chain = SetupReadiness(); chain.keychainReady = true; chain.profileReady = true; chain.notifications = .notRequested
         setupTestReadiness = chain; setupTestCanRequestLocation = true
         var chainCalls: [SetupAutomaticAction] = []
         setupTestActionRunner = { action in chainCalls.append(action); if action == .service { self.busy = true } }
         auditSetup(); auditSetup()
         require(chainCalls == [.location],"Fresh setup did not begin with one native location request")
-        chain.locationGranted = true; setupTestReadiness = chain; auditSetup()
-        require(chainCalls == [.location,.service],"Location grant did not automatically advance to service installation")
+        performSetupAction(.skipLocation)
+        require(chainCalls == [.location,.service],"Location skip did not automatically advance to service installation")
+        chain.locationRequired = false
         chain.serviceReady = true; setupTestReadiness = chain; busy = false; auditSetup()
         require(chainCalls == [.location,.service,.notifications],"Ready service did not automatically advance to notifications")
         chain.notifications = .allowed; setupTestReadiness = chain
         for _ in 0..<100 { auditSetup() }
-        require(chainCalls.count == 3 && settings.mode == .off,"Completed startup reopened prompts or enabled VPN from Off")
+        require(chainCalls.count == 3 && settings.mode == .auto,"Completed startup reopened prompts or changed Auto mode")
         setup.automation = SetupAutomation()
         setupTestActionRunner = { _ in require(false,"Already-granted startup prompted unnecessarily") }
         auditSetup()
         setupTestReadiness = nil; setupTestActionRunner = nil; setupTestCanRequestLocation = false; setup.automation = SetupAutomation(); busy = false
-        print("Native startup workflow passed: Off/Auto/On, old or missing service, delayed installer, automatic permission chain and already-granted skip. OS side effects replaced; no installed-service changes.")
+        print("Native startup workflow passed: Off/Auto/On, old or missing service, manual mode without location, optional Wi-Fi skip, delayed installer and already-granted setup. OS side effects replaced; no installed-service changes.")
+        print("UX regressions passed: exact SSIDs, applied routing status and IPC loss, accessible profile/mode controls, live Events and scroll position.")
         let start = CFAbsoluteTimeGetCurrent()
         for _ in 0..<1000 { updateStatus() }
         let milliseconds = (CFAbsoluteTimeGetCurrent()-start)*1000/1000
         print(String(format:"Unchanged UI update: %.3f ms per call (1000 calls); no layout rebuild. This is not a display FPS measurement.",milliseconds))
-        print("UI checks passed: five tabs, three menu themes, update indicators, profile layouts, open menu refresh without reopening, unchanged status preserves view, inside/outside clicks, monitor cleanup and file drop. No Keychain or network changes.")
+        print("UI checks passed: six tabs, three menu themes, update indicators, profile layouts, open menu refresh without reopening, unchanged status preserves view, inside/outside clicks, monitor cleanup and file drop. No Keychain or network changes.")
         NSApp.terminate(nil)
     }
     func renderPreview() {
@@ -1415,6 +1649,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         if CommandLine.arguments.contains("--preview-connected") {
             serviceAvailable = true
             status = ServiceStatus(phase:.connected,mode:.auto,profileID:settings.selectedID,profileName:selectedProfile()?.name,network:"Другая Wi-Fi-сеть",message:"VPN подключён · связь проверена",guardActive:true,verifiedAt:Date(),events:[],tunnel:nil)
+            status.routingMode = .all
         }
         if let i = CommandLine.arguments.firstIndex(of:"--preview-console-style"), i+1 < CommandLine.arguments.count { testConsoleAppearance = ConsoleAppearance(rawValue:CommandLine.arguments[i+1]) }
         if let i = CommandLine.arguments.firstIndex(of:"--preview-routing-style"), i+1 < CommandLine.arguments.count { testRoutingAppearance = RoutingAppearance(rawValue:CommandLine.arguments[i+1]) }
