@@ -1,0 +1,11 @@
+{
+  "version": "1.0.9",
+  "build": 115,
+  "runID": 52169216745,
+  "commit": "05eafef303ce3a2c53a45fc92fe31d499c0e5629",
+  "sha256": "b8c37e691c96a9b9534e87da1c8e8c3c8821037f354be1ad1a68c11b4c53485a",
+  "archiveVerificationRunners": [
+    "macos-15",
+    "macos-15-intel"
+  ]
+}
