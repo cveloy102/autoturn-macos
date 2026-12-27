@@ -15,6 +15,9 @@ struct SetupReadiness {
     var notifications = NotificationAccess.unknown
     var notificationsSkipped = false
     var pendingImports = 0
+    static func requiresLocation(mode: Mode, skipped: Bool) -> Bool {
+        mode == .auto && !skipped
+    }
     var stage: SetupStage {
         if !keychainReady { return .keychain }
         if !profileReady { return .profile }

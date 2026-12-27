@@ -31,7 +31,7 @@ class ProfileDropView: NSView {
         super.draw(dirtyRect)
         if draggingFile || showDropBorder {
             (draggingFile ? Palette.red : Palette.line).setStroke()
-            let path = NSBezierPath(roundedRect:bounds.insetBy(dx:2,dy:2),xRadius:6,yRadius:6); path.lineWidth = draggingFile ? 3 : 1; path.stroke()
+            let path = NSBezierPath(roundedRect:bounds.insetBy(dx:2,dy:2),xRadius:12,yRadius:12); path.lineWidth = draggingFile ? 3 : 1; path.stroke()
         }
     }
 }

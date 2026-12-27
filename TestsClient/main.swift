@@ -24,6 +24,42 @@ while completions < 3 && Date() < deadline { RunLoop.current.run(until:Date().ad
 guard completions == 3, received == ["first","stop","pending-999"] else { fatalError("Network backlog delayed Stop or dropped the newest sample: \(received)") }
 print("Client regression passed: 1000 queued observations coalesced, Stop precedes newest observation")
 
+// The newest ordinary observation may have nil SSID on the same subnet, so
+// it cannot replace an explicit trust-revocation notification in the mailbox.
+// Real change storms coalesce in their own barrier slot, including across a
+// slow RPC, but must never reorder explicit Stop or revive an older sample.
+let epochEntered = DispatchSemaphore(value:0), epochRelease = DispatchSemaphore(value:0)
+var epochReceived: [String] = [], epochCompletions = 0
+let epochClient = ServiceClient(transport: { request in
+    if request.command == "network", let network = request.network {
+        if network.invalidatesSSIDTrust == true {
+            epochReceived.append("revoked-" + String(Int(network.sampledContinuouslyAt!)))
+        } else { epochReceived.append(network.ssid ?? "unknown") }
+    } else { epochReceived.append(request.command) }
+    if epochReceived.count == 1 {
+        epochEntered.signal()
+        guard epochRelease.wait(timeout:.now()+5) == .success else { fatalError("Epoch transport timed out") }
+    }
+    return RPCResponse(ok:true,status:ServiceStatus(),error:nil)
+})
+func epochSend(_ request: RPCRequest) { epochClient.send(request) { _ in epochCompletions += 1 } }
+func revoke(_ epoch: Int) -> RPCRequest {
+    RPCRequest(command:"network",settings:nil,network:NetworkObservation(available:false,interface:nil,ssid:nil,gateway:nil,sampledAt:Date(),sampledContinuouslyAt:Double(epoch),invalidatesSSIDTrust:true))
+}
+let nilSample = RPCRequest(command:"network",settings:nil,network:NetworkObservation(available:true,interface:"en0",ssid:nil,gateway:"192.168.1.1",sampledAt:Date()))
+epochSend(sample("home-inflight"))
+guard epochEntered.wait(timeout:.now()+5) == .success else { fatalError("Epoch transport did not start") }
+epochSend(sample("obsolete-home"))
+for epoch in 0..<1000 { epochSend(revoke(epoch)); epochSend(nilSample) }
+epochSend(RPCRequest(command:"stop",settings:nil,network:nil))
+epochSend(revoke(1000)); epochSend(nilSample)
+epochRelease.signal()
+let epochDeadline = Date().addingTimeInterval(5)
+while epochCompletions < 5 && Date() < epochDeadline { RunLoop.current.run(until:Date().addingTimeInterval(0.01)) }
+guard epochCompletions == 5, epochReceived == ["home-inflight","revoked-999","stop","revoked-1000","unknown"] else { fatalError("Network epoch revocation was dropped, reordered or unbounded: \(epochReceived)") }
+print("Client revocation regression passed: 1000 actual-change notifications collapse without losing invalidation or Stop order")
+
+
 let switchEntered = DispatchSemaphore(value:0), switchRelease = DispatchSemaphore(value:0)
 var selections: [String] = [], switchCompletions = 0
 let switchingClient = ServiceClient(transport: { request in

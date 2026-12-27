@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT" # Fixture resources/outputs are resolved relative to the project.
 mkdir -p "$ROOT/.build"
 if [ -x /Library/Developer/CommandLineTools/usr/bin/swiftc ]; then
  SWIFTC=/Library/Developer/CommandLineTools/usr/bin/swiftc
@@ -26,7 +27,12 @@ sh -n "$ROOT/Resources/install-service.sh"
 "$SWIFTC" -sdk "$SDK" "$ROOT"/Sources/Shared/*.swift "$ROOT/Sources/App/NetworkObserver.swift" "$ROOT/TestsNetwork/main.swift" -framework AppKit -framework CoreWLAN -framework CoreLocation -framework Network -framework SystemConfiguration -o "$ROOT/.build/network-tests"
 "$ROOT/.build/network-tests"
 
+"$SWIFTC" -sdk "$SDK" "$ROOT"/Sources/Shared/*.swift "$ROOT/Sources/App/NetworkObserver.swift" "$ROOT/Sources/App/Storage.swift" "$ROOT/Sources/App/RoutingDatabase.swift" "$ROOT/Sources/App/LoginRegistration.swift" "$ROOT/Sources/Helper/Networking.swift" "$ROOT/Sources/Helper/DNSRouter.swift" "$ROOT/Sources/Helper/RoutingCore.swift" "$ROOT/Sources/Helper/OwnedProcessRecovery.swift" "$ROOT/Sources/Helper/Service.swift" "$ROOT/TestsNetworkIntegration/main.swift" -framework Network -framework SystemConfiguration -framework AppKit -framework CoreWLAN -framework CoreLocation -framework Security -o "$ROOT/.build/network-integration-tests"
+"$ROOT/.build/network-integration-tests"
+
 "$SWIFTC" -sdk "$SDK" "$ROOT"/Sources/Shared/*.swift "$ROOT/TestsRoutingDNS/main.swift" -o "$ROOT/.build/routing-dns-fixture"
 
 "$SWIFTC" -sdk "$SDK" "$ROOT"/Sources/Shared/*.swift "$ROOT/Sources/App/RoutingDatabase.swift" "$ROOT/TestsRoutingDatabase/main.swift" -o "$ROOT/.build/routing-database-tests"
 "$ROOT/.build/routing-database-tests"
+
+/bin/bash "$ROOT/scripts/test-diagnostics.sh"

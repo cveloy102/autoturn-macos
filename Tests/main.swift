@@ -34,12 +34,32 @@ DisableCookies=true
 PublicKey=\(key)
 PresharedKey=\(key)
 Endpoint=198.51.100.10:51820
-AllowedIPs=192.168.1.0/24
+AllowedIPs=0.0.0.0/0, ::/0
 PersistentKeepalive=22-30
 """
 let profile = try Profile.parse(config,name:"Primary")
 expect(profile.hasIPv6,"IPv6 address lost")
-expect(profile.peer["allowedips"] == "0.0.0.0/0, ::/0","V1 must enforce full tunnel")
+expect(profile.peer["allowedips"] == "0.0.0.0/0, ::/0","Full dual-stack profile must be preserved")
+let allowed = "AllowedIPs=0.0.0.0/0, ::/0"
+for invalidAllowed in ["192.168.1.0/24", "0.0.0.0/0", "0.0.0.0/0, fd00::/64"] {
+    do {
+        _ = try Profile.parse(config.replacingOccurrences(of:allowed,with:"AllowedIPs=" + invalidAllowed),name:"Synthetic")
+        fatalError("A restricted peer was silently widened")
+    } catch { expect(error.localizedDescription.contains("AllowedIPs"),"Restricted profile did not explain the incompatible AllowedIPs") }
+}
+let ipv4Config = config.replacingOccurrences(of:"Address=10.8.0.2/32, fd00::2/128",with:"Address=10.8.0.2/32").replacingOccurrences(of:allowed,with:"AllowedIPs=0.0.0.0/0")
+let ipv4Profile = try Profile.parse(ipv4Config,name:"IPv4 only")
+expect(ipv4Profile.peer["allowedips"] == "0.0.0.0/0","IPv4-only profile was unnecessarily broadened")
+let ipv4API = try ipv4Profile.uapi(ip:"198.51.100.10")
+expect(!ipv4API.contains("allowed_ip=::/0"),"IPv6 was silently added to the peer configuration")
+let ipv4Roundtrip = try ipv4Profile.validated()
+expect(ipv4Roundtrip == ipv4Profile,"IPv4-only profile changed during helper validation")
+let equivalentFull = try Profile.parse(config.replacingOccurrences(of:allowed,with:"AllowedIPs=0.0.0.0/1,128.0.0.0/1,::/1,8000::/1"),name:"Equivalent defaults")
+expect(equivalentFull.peer["allowedips"] == profile.peer["allowedips"],"Equivalent full coverage was rejected or lost")
+do {
+    _ = try Profile.parse(config.replacingOccurrences(of:"Endpoint=198.51.100.10:51820",with:"Endpoint=[2001:db8::1]:51820"),name:"IPv6 Endpoint")
+    fatalError("Unsupported IPv6 Endpoint was accepted")
+} catch { expect(error.localizedDescription.contains("IPv6") && error.localizedDescription.contains("Endpoint"),"Unsupported IPv6 Endpoint did not explain the limitation") }
 let uapi = try profile.uapi(ip:"198.51.100.10")
 expect(uapi.contains("s3=18\n") && uapi.contains("s4=19\n"),"AWG 3.1 padding lost")
 expect(uapi.contains("h1=100-200\n") && uapi.contains("i5=<r 80>\n"),"AWG 3.1 obfuscation lost")
@@ -77,6 +97,17 @@ expect(!Policy.wantsVPN(mode:.auto,network:home,homes:["Home"]),"Home should use
 expect(Policy.wantsVPN(mode:.auto,network:away,homes:["Home"]),"Away must use VPN")
 expect(Policy.wantsVPN(mode:.auto,network:offline,homes:["Home"]),"Offline must retain protection")
 expect(Policy.wantsVPN(mode:.auto,network:unknown,homes:["Home"]),"Unknown SSID must not be trusted")
+let composed = "Caf\u{00e9}"
+let decomposed = "Cafe\u{0301}"
+expect(composed == decomposed && !Policy.sameSSID(composed,decomposed),"Canonical Unicode equivalence wrongly equated Wi-Fi names")
+let lookalike = NetworkObservation(available:true,interface:"en0",ssid:decomposed,gateway:"192.168.1.1")
+expect(Policy.wantsVPN(mode:.auto,network:lookalike,homes:[composed]),"Different SSID bytes could bypass VPN")
+expect(!Policy.wantsVPN(mode:.auto,network:lookalike,homes:[decomposed]),"Exact trusted SSID was not recognized")
+let literal = NetworkObservation(available:true,interface:"en0",ssid:" Home,Guest ",gateway:"192.168.1.1")
+expect(!Policy.wantsVPN(mode:.auto,network:literal,homes:[" Home,Guest "]),"Literal comma and spaces in SSID were not preserved")
+expect(Policy.wantsVPN(mode:.auto,network:literal,homes:["Home,Guest","Home","Guest"]),"SSID list normalized a different name into home trust")
+let legacyStatus = try JSONDecoder().decode(ServiceStatus.self,from:Data("{\"phase\":\"setup\",\"mode\":\"auto\",\"network\":\"unknown\",\"message\":\"setup\",\"guardActive\":false,\"events\":[]}".utf8))
+expect(legacyStatus.routingMode == nil && legacyStatus.guardPersistenceError == nil,"Absent new status fields were not backward compatible")
 expect(Policy.wantsVPN(mode:.on,network:home,homes:["Home"]),"Manual on lost")
 expect(!Policy.wantsVPN(mode:.off,network:away,homes:["Home"]),"Explicit off lost")
 expect(Policy.next(index:0,count:1) == 0,"One profile must retry itself")
@@ -223,10 +254,39 @@ for minimumOS in ["13.-1", "13.+1", "13.0.-1", "13..0"] {
     var release = manifest; release.minimumOS = minimumOS
     do { _ = try Updater.validateMetadata(sign(release),publicKey:signingKey.publicKey.rawRepresentation,installedBuild:1); fatalError("Invalid OS component accepted") } catch { passed += 1 }
 }
+// Trust-root rotation (public data only). Verify the historical envelope was
+// actually signed by the old root, then ensure the current root rejects it;
+// existing synthetic signer tests above still cover positive metadata/archive
+// verification and tamper rejection. The exact new production envelope is
+// separately verified by verify-release.py before any publication.
+let trustRoot = URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent()
+let updatePublicText = try String(contentsOf:trustRoot.appendingPathComponent("Resources/update-public-key.txt"),encoding:.utf8).trimmingCharacters(in:.whitespacesAndNewlines)
+guard let updatePublic = Data(base64Encoded:updatePublicText), updatePublic.count == 32 else { fatalError("Invalid update trust root") }
+expect(SHA256.hash(data:updatePublic).map { String(format:"%02x",$0) }.joined() == "b8c94c3069fb4f8fd884e5a279fee3bde9dfb4af6af772823f028883852b1eb2","Unexpected 1.0.9 update trust root")
+let previousUpdatePublic = Data(base64Encoded:"HiV0bBf3m5S9lCCMjrm4lxTdfT/KtBu5H5E8gyq+cvE=")!
+expect(updatePublic != previousUpdatePublic,"Old update key was not replaced")
+let historicalRelease = try Data(contentsOf:trustRoot.appendingPathComponent("releases/1.0.7/macos-update.json"))
+let historicalAccepted = try Updater.validateMetadata(historicalRelease,publicKey:previousUpdatePublic,installedBuild:0)
+expect(historicalAccepted?.version == "1.0.7" && historicalAccepted?.build == 113,"Historical release fixture is not authentic under the old trust root")
+do {
+    _ = try Updater.validateMetadata(historicalRelease,publicKey:updatePublic,installedBuild:0)
+    fatalError("Historical update signed by the old root accepted after trust rotation")
+} catch { passed += 1 }
+
+do {
+    _ = try Updater.validateMetadata(validEnvelope,publicKey:updatePublic,installedBuild:1)
+    fatalError("Untrusted fixture signer accepted by the current production root")
+} catch { passed += 1 }
+do {
+    try Updater.validateArchive(archiveData,release:archiveRelease,publicKey:updatePublic)
+    fatalError("Archive signed by an unrelated fixture trusted by the current production root")
+} catch { passed += 1 }
+
 // A correctly signed bundle must include a universal routing engine too.
 if let path = ProcessInfo.processInfo.environment["AT_TEST_BUNDLE"] {
     let app = URL(fileURLWithPath:path)
     let bundle = Bundle(url:app)!
+    expect(bundle.object(forInfoDictionaryKey:"ATUpdatePublicKey") as? String == updatePublicText,"Built app has a different update root from source/CI verifier")
     var release = manifest
     release.version = bundle.object(forInfoDictionaryKey:"CFBundleShortVersionString") as! String
     release.build = Int(bundle.object(forInfoDictionaryKey:"CFBundleVersion") as! String)!

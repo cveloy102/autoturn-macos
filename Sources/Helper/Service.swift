@@ -4,7 +4,7 @@ import Network
 
 let support = "/Library/Application Support/AutoTurn"
 struct Installation: Codable { var uid: UInt32; var cdhashes: [String]; var engine: String }
-struct SavedGuard: Codable { var required: Bool; var token: String? }
+struct SavedGuard: Codable, Equatable { var required: Bool; var token: String? }
 
 final class Service {
     let queue = DispatchQueue(label: "ru.hl100.autoturn.service")
@@ -41,6 +41,9 @@ final class Service {
     var index = 0, failures = 0, attempted = 0, round = 0
     var nextCheck = Date.distantPast
     var guardRequired = false
+    private var lastSavedGuard: SavedGuard?
+    private var guardWritePending = false
+    private var guardURL: URL { URL(fileURLWithPath:stateDirectory + "/guard.json") }
     var pendingTunnelReset = false
     var startupRecoveryError: Error?
     let installation: Installation
@@ -60,8 +63,16 @@ final class Service {
         status.serviceInstance = UUID().uuidString
         observedPhysical = physical()
         timer = DispatchSource.makeTimerSource(queue: queue)
-        if let saved = try? JSONDecoder().decode(SavedGuard.self, from: Data(contentsOf: URL(fileURLWithPath: stateDirectory + "/guard.json"))) {
+        do {
+            let saved = try JSONDecoder().decode(SavedGuard.self,from:Data(contentsOf:guardURL))
             guardRequired = saved.required; guardManager.restoreToken(saved.token)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            // A new installation legitimately has no persisted state.
+        } catch {
+            // Do not guess ownership of a PF token, erase a damaged record, or
+            // claim that protection was restored. Explicit Off/Recover still works.
+            let warning = "Не удалось прочитать состояние защиты. Восстановление блокировки после перезапуска не подтверждено."
+            status.guardPersistenceError = warning; event(warning)
         }
         if guardRequired { do { try guardManager.apply(tunnel:nil,profile:nil); saveGuard() } catch { status.phase = .error; status.message = "Не удалось восстановить блокировку после перезапуска" } }
         if monitoring && stateDirectory == support {
@@ -74,7 +85,8 @@ final class Service {
         timer.setEventHandler { [weak self] in self?.tick() }; timer.resume()
         monitor.pathUpdateHandler = { [weak self] _ in guard let self = self else { return }; self.queue.async { self.physicalNetworkChanged() } }
         if monitoring { monitor.start(queue: DispatchQueue(label: "ru.hl100.autoturn.path")) }
-        event("Служба запущена; сохранённая блокировка=\(guardRequired)")
+        if status.guardPersistenceError == nil { event("Служба запущена; сохранённая блокировка=\(guardRequired)") }
+        else { event("Служба запущена; сохранённое состояние блокировки не подтверждено") }
     }
     func physicalNetworkChanged() {
         // VPN route/DNS changes also trigger NWPathMonitor. Only an actual physical
@@ -95,7 +107,7 @@ final class Service {
               sampleContinuous <= receivedContinuous + 2, receivedContinuous - sampleContinuous < 20,
               sampleContinuous >= observedContinuousAt else { return false }
         if !value.available || value.interface != observation.interface || value.gateway != observation.gateway ||
-            (value.ssid != nil && value.ssid != confirmedNetwork?.ssid) {
+            (value.ssid != nil && !Policy.sameSSID(value.ssid,confirmedNetwork?.ssid)) {
             confirmedNetwork = nil; confirmedAt = .distantPast; confirmedContinuousAt = -Double.infinity
         }
         observation = value; observedAt = min(sampledAt,receivedAt)
@@ -115,7 +127,26 @@ final class Service {
             catch { status.eventLogError = "Не удалось сохранить журнал событий" }
         }
     }
-    func saveGuard() { if let data = try? JSONEncoder().encode(SavedGuard(required: guardRequired, token: guardManager.token)) { try? data.write(to: URL(fileURLWithPath: stateDirectory + "/guard.json"), options: .atomic); chmod(stateDirectory + "/guard.json", 0o600) } }
+    func saveGuard() {
+        let desired = SavedGuard(required:guardRequired,token:guardManager.token)
+        do {
+            // Stable ticks need not replace the file. Verify it still exists and
+            // matches: a missing/changed journal must not be hidden by the cache.
+            if !guardWritePending, lastSavedGuard == desired,
+               let existing = try? Data(contentsOf:guardURL),
+               let record = try? JSONDecoder().decode(SavedGuard.self,from:existing), record == desired { return }
+            try JSONEncoder().encode(desired).write(to:guardURL,options:.atomic)
+            guard chmod(guardURL.path,0o600) == 0 else { throw AppError.message("Не удалось защитить файл состояния") }
+            lastSavedGuard = desired; guardWritePending = false
+            if status.guardPersistenceError != nil { status.guardPersistenceError = nil; event("Состояние защиты снова сохранено") }
+        } catch {
+            // Do not skip applying PF on activation or releasing it on Off just
+            // because the filesystem failed. Report durability separately.
+            lastSavedGuard = nil; guardWritePending = true
+            let warning = "Не удалось сохранить состояние защиты. После перезапуска восстановление не гарантировано."
+            if status.guardPersistenceError != warning { status.guardPersistenceError = warning; event(warning) }
+        }
+    }
     func handle(_ request: RPCRequest) -> RPCResponse {
         do {
             switch request.command {
@@ -145,7 +176,7 @@ final class Service {
                 event("Настройки применены"); tick()
             case "network":
                 guard let value = request.network else { throw AppError.message("Нет состояния сети") }
-                let changed = (value.ssid != nil && value.ssid != confirmedNetwork?.ssid) || value.interface != observation.interface || value.gateway != observation.gateway || value.available != observation.available
+                let changed = (value.ssid != nil && !Policy.sameSSID(value.ssid,confirmedNetwork?.ssid)) || value.interface != observation.interface || value.gateway != observation.gateway || value.available != observation.available
                 if recordNetwork(value) && changed { nextCheck = .distantPast }; tick()
             case "check":
                 // A manual check starts/joins a probe. Its immediate RPC reply
@@ -180,11 +211,14 @@ final class Service {
             let failed = request.command != "status" && status.phase == .error
             return RPCResponse(ok: !failed, status: status, error: failed ? status.message : nil)
         } catch {
+            status.routingMode = nil
             status.phase = .error; status.message = error.localizedDescription; status.guardActive = guardManager.active
             event(status.message); return RPCResponse(ok: false, status: status, error: status.message)
         }
     }
     func tick() {
+        // Retry even when Off/Home requires no more network cleanup.
+        if guardWritePending { saveGuard() }
         let wallTime = now(), continuousTime = continuousNow()
         if let previous = previousTickContinuous, continuousTime - previous > 20 {
             // Protect immediately, but let the app deliver a fresh post-wake SSID
@@ -228,8 +262,9 @@ final class Service {
         status.mode = settings.mode
         let wanted = settings.mode == .off ? false : settings.profiles.isEmpty ? guardRequired : Policy.wantsVPN(mode: settings.mode, network: network, homes: settings.homeSSIDs)
         defer {
+            if status.phase != .connected || status.verifiedAt == nil || !guardManager.active { status.routingMode = nil }
             status.dnsMessage = secureDNS.message
-            let decision = "mode=\(settings.mode.rawValue) phase=\(status.phase.rawValue) guard=\(guardManager.active) available=\(network.available) ssidKnown=\(network.ssid != nil) home=\(network.ssid.map { settings.homeSSIDs.contains($0) } ?? false) interface=\(physical.interface ?? "none") routing=\(settings.routing.mode.rawValue) physicalDNSKnown=\(!physical.dnsServers.isEmpty) dnsMatchesGateway=\(physical.dnsServers.first != nil && physical.dnsServers.first == physical.gateway)"
+            let decision = "mode=\(settings.mode.rawValue) phase=\(status.phase.rawValue) guard=\(guardManager.active) available=\(network.available) ssidKnown=\(network.ssid != nil) home=\(Policy.isHome(network.ssid,homes:settings.homeSSIDs)) interface=\(physical.interface ?? "none") routing=\(settings.routing.mode.rawValue) physicalDNSKnown=\(!physical.dnsServers.isEmpty) dnsMatchesGateway=\(physical.dnsServers.first != nil && physical.dnsServers.first == physical.gateway)"
             if decision != lastDecision {
                 lastDecision = decision
                 let age = Int(max(0,min(86400,now().timeIntervalSince(observedAt))))
@@ -277,13 +312,16 @@ final class Service {
                 status.message = "Проверяем домашнюю сеть после сна. Защита включена."
                 return
             }
-            if retryTunnelAfterBackoff && now() >= nextCheck { index = 0 }
-            if ((changed || pendingTunnelReset || (retryTunnelAfterBackoff && now() >= nextCheck)) && tunnel.running) || (!tunnel.running && tunnel.interface != nil) {
+            let retryDue = retryTunnelAfterBackoff && now() >= nextCheck
+            if ((changed || pendingTunnelReset || retryDue) && tunnel.running) || (!tunnel.running && tunnel.interface != nil) {
                 try stopProtectedTunnel(physical: physical)
                 retryTunnelAfterBackoff = false
                 nextCheck = .distantPast
                 event("Пересоздаём туннель после изменения сети, профиля или остановки движка")
             }
+            // Start the new round once, even when no engine was created during
+            // the previous round. A failed cleanup above leaves the retry armed.
+            if retryDue { index = 0; retryTunnelAfterBackoff = false }
             pendingTunnelReset = false
             if !network.available || settings.profiles.isEmpty {
                 cancelHealthProbe()
@@ -419,12 +457,16 @@ final class Service {
         let wasConnected = status.phase == .connected
         status.phase = .connected
         status.message = settings.routing.mode == .rules ? "VPN подключён · маршруты по доменам" : "VPN подключён · трафик проверен"
+        // Only this successful probe commits the effective routing mode. It is
+        // not the app's requested mode, or even the helper's pending settings.
+        status.routingMode = guardManager.active ? settings.routing.mode : nil
         status.verifiedAt = now(); failures = 0; attempted = 0; round = 0
         settings.selectedID = status.profileID
         retryTunnelAfterBackoff = false; nextCheck = now().addingTimeInterval(30)
         if !wasConnected { event("\(status.profileName ?? "Профиль"): доступ через VPN подтверждён") }
     }
     private func connectionFailed(immediate: Bool) {
+        status.routingMode = nil
         secureDNS.setTunnel(nil); dnsTunnel = nil
         do {
             try domainRoutes.configure(settings.routing,physical:observedPhysical)
@@ -454,6 +496,7 @@ final class Service {
         catch { status.phase = .error; status.message = error.localizedDescription; nextCheck = now().addingTimeInterval(30) }
     }
     private func stopProtectedTunnel(physical: PhysicalNetwork) throws {
+        status.routingMode = nil
         cancelHealthProbe()
         // Tighten PF before removing the core's physical sockets and old tunnel.
         try guardManager.configureRouting(RoutingSettings(), physical: physical)

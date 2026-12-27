@@ -86,7 +86,16 @@ final class ServiceClient {
     private var inFlight = false
     func send(_ request: RPCRequest, completion: @escaping (Result<RPCResponse, Error>) -> Void) {
         if request.command == "network" {
-            pendingNetwork = Job(request:request,completions:[completion])
+            if request.network?.invalidatesSSIDTrust == true {
+                // A newer epoch invalidates any queued prior sample. Preserve
+                // this barrier even if a fresh nil-SSID sample arrives quickly;
+                // otherwise the helper could retain its old confirmed home lease.
+                pendingNetwork = nil
+                let job = Job(request:request,completions:[completion])
+                if commands.last?.request.command == "network", commands.last?.request.network?.invalidatesSSIDTrust == true {
+                    commands[commands.count-1] = job
+                } else { commands.append(job) }
+            } else { pendingNetwork = Job(request:request,completions:[completion]) }
         } else if request.command == "configure", commands.last?.request.command == "configure" {
             commands[commands.count-1].request = request
             commands[commands.count-1].completions.append(completion)

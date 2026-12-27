@@ -465,3 +465,133 @@ _ = try transitionDNS.resolve(dnsQuery("public.example"))
 check(dnsTrace == [leasePhysical.interface!],"Ordinary DNS stopped after VPN health failure")
 _ = dnsService.handle(RPCRequest(command:"stop",settings:nil,network:nil))
 print("\(passed) service checks including DNS isolation during two-profile failover and stale success callbacks passed")
+
+// A completed round can leave no engine at all (e.g. neither endpoint could
+// start). The next round still tries every profile after, not during, backoff.
+final class FallibleStartTunnel: ManagedTunnel {
+    var running = false, interface: String?, attempts: [String] = [], available = Set<String>()
+    func recoverJournal() {}
+    func stop() { running = false; interface = nil }
+    func start(_ p: Profile, physical: PhysicalNetwork, engine: String) throws {
+        attempts.append(p.id)
+        guard available.contains(p.id) else { throw AppError.message("Fixture: engine unavailable") }
+        running = true; interface = "utun900"
+    }
+}
+do {
+    let path = directory.appendingPathComponent("round-retry")
+    try FileManager.default.createDirectory(at:path,withIntermediateDirectories:true)
+    var time = clock
+    let pf = GuardFake(), engine = FallibleStartTunnel()
+    let s = Service(Installation(uid:501,cdhashes:[],engine:"unused"),protection:pf,managedTunnel:engine,routing:LeaseRoutes(),physical:{primaryPhysical},health:{_ in true},stateDirectory:path.path,monitoring:false,now:{time},continuousNow:{time.timeIntervalSince1970})
+    var options = Settings(); options.mode = .on; options.profiles = [mainProfile,reserveProfile]; options.primaryID = mainProfile.id
+    func advance(_ seconds: Int) { for _ in 0..<seconds { time += 1; s.tick() } }
+    _ = s.handle(RPCRequest(command:"configure",settings:options,network:nil)); advance(1)
+    let pair = [mainProfile.id,reserveProfile.id]
+    check(engine.attempts == pair && pf.active,"First failed startup round did not try both profiles under protection")
+    engine.available = [reserveProfile.id]
+    advance(29)
+    check(engine.attempts == pair && s.status.phase == .recovering && pf.active,"No-engine recovery ignored the timer or disabled protection")
+    advance(2)
+    check(engine.attempts == pair+pair && s.status.phase == .connected && s.status.profileID == reserveProfile.id && pf.active,"A recovered reserve was starved by retrying the primary on every tick")
+}
+
+// Keep the pending retry if cleanup of the previous engine fails. Do not
+// create a second engine or claim success until cleanup itself succeeds.
+do {
+    let path = directory.appendingPathComponent("retry-cleanup")
+    try FileManager.default.createDirectory(at:path,withIntermediateDirectories:true)
+    var time = clock, isHealthy = false
+    let pf = GuardFake(), engine = TunnelFake(), routes = LeaseRoutes()
+    let s = Service(Installation(uid:501,cdhashes:[],engine:"unused"),protection:pf,managedTunnel:engine,routing:routes,physical:{primaryPhysical},health:{_ in isHealthy},stateDirectory:path.path,monitoring:false,now:{time},continuousNow:{time.timeIntervalSince1970})
+    var options = Settings(); options.mode = .on; options.profiles = [mainProfile]
+    func advance(_ seconds: Int) { for _ in 0..<seconds { time += 1; s.tick() } }
+    _ = s.handle(RPCRequest(command:"configure",settings:options,network:nil)); advance(20)
+    routes.failStop = true; isHealthy = true; advance(30)
+    check(engine.starts == 1 && s.status.phase == .error && s.retryTunnelAfterBackoff && pf.active,"Failed cleanup consumed the retry, restarted the engine, or released protection")
+    routes.failStop = false; advance(29)
+    check(engine.starts == 1 && s.status.phase != .connected,"Restart or success reported before cleanup retry deadline")
+    advance(1)
+    check(engine.starts == 2 && s.status.phase == .connected && pf.active,"Successful cleanup retry did not recreate and verify the tunnel")
+}
+
+// Only a fully registered, running core is reusable. Stub the two DNS
+// operations so no system resolver, route, PF or process is touched here.
+do {
+    var installs = 0, rollbacks = 0
+    var installFails = true, rollbackFails = false
+    let core = RoutingCoreManager(protection:GuardFake(),directory:directory.path,installDNS:{
+        installs += 1
+        if installFails { throw AppError.message("fixture: DNS install") }
+    },removeDNS:{
+        rollbacks += 1
+        if rollbackFails { throw AppError.message("fixture: DNS rollback") }
+    })
+    do { try core.finishStartup(fingerprint:"config"); check(false,"Failed DNS registration reported success") }
+    catch { check(installs == 1 && rollbacks == 1 && core.fingerprint.isEmpty,"Failed DNS registration remained cached or skipped rollback") }
+    rollbackFails = true
+    do { try core.finishStartup(fingerprint:"config"); check(false,"Failed routing rollback reported success") }
+    catch { check(core.fingerprint.isEmpty && error.localizedDescription.contains("fixture: DNS install") && error.localizedDescription.contains("fixture: DNS rollback"),"Rollback obscured the original registration error or cached the failed core") }
+    rollbackFails = false; installFails = false
+    try core.finishStartup(fingerprint:"config")
+    check(installs == 3 && rollbacks == 2 && core.fingerprint == "config","Retry did not really register DNS or commit the completed configuration")
+}
+
+do {
+    let path = directory.appendingPathComponent("effective-mode")
+    try FileManager.default.createDirectory(at:path,withIntermediateDirectories:true)
+    let pf = GuardFake()
+    var completions: [(Bool) -> Void] = []
+    let s = Service(Installation(uid:501,cdhashes:[],engine:"unused"),protection:pf,managedTunnel:TunnelFake(),routing:LeaseRoutes(),physical:{primaryPhysical},asyncHealth:{_,_,c in completions.append(c)},stateDirectory:path.path,monitoring:false)
+    var options = Settings(); options.mode = .on; options.profiles = [mainProfile]
+    _ = s.handle(RPCRequest(command:"configure",settings:options,network:nil))
+    check(s.status.routingMode == nil,"Unverified full tunnel advertised an effective routing mode")
+    completions.last!(true); s.queue.sync {}
+    check(s.status.routingMode == .all && pf.active,"Verified full tunnel did not advertise its effective routing mode")
+    options.routing.mode = .rules
+    _ = s.handle(RPCRequest(command:"configure",settings:options,network:nil))
+    check(s.status.routingMode == nil,"Pending switch to rules advertised either old or desired mode")
+    completions.last!(false); s.queue.sync {}
+    check(s.status.routingMode == nil && pf.active,"Failed health check claimed an effective rules mode")
+    _ = s.handle(RPCRequest(command:"check",settings:nil,network:nil)); completions.last!(true); s.queue.sync {}
+    check(s.status.routingMode == .rules,"Successfully applied and verified rules mode was missing")
+    _ = s.handle(RPCRequest(command:"stop",settings:nil,network:nil))
+    check(s.status.routingMode == nil,"Stopped service retained an effective routing mode")
+}
+print("\(passed) service checks including restart rounds, DNS registration rollback and effective routing mode passed")
+
+// Real atomic-file failure in a temporary state directory and fake PF. No
+// injected errno can accidentally allow a real network or privileged action.
+do {
+    let path = directory.appendingPathComponent("guard-persistence")
+    let journal = path.appendingPathComponent("guard.json")
+    try FileManager.default.createDirectory(at:journal,withIntermediateDirectories:true)
+    let pf = GuardFake(), engine = TunnelFake()
+    func newService(_ pf: GuardFake, _ engine: TunnelFake) -> Service {
+        Service(Installation(uid:501,cdhashes:[],engine:"unused"),protection:pf,managedTunnel:engine,routing:LeaseRoutes(),physical:{primaryPhysical},health:{_ in true},stateDirectory:path.path,monitoring:false)
+    }
+    let s = newService(pf,engine)
+    check(s.status.guardPersistenceError != nil && pf.token == nil,"Unreadable guard record was reported as restored or acquired a guessed token")
+    var cfg = Settings(); cfg.mode = .on; cfg.profiles = [mainProfile]
+    _ = s.handle(RPCRequest(command:"configure",settings:cfg,network:nil))
+    check(s.status.phase == .connected && s.status.guardActive && s.status.guardPersistenceError != nil,"Disk failure hid degraded persistence or disabled live PF protection")
+    try FileManager.default.removeItem(at:journal); s.tick()
+    let saved = try JSONDecoder().decode(SavedGuard.self,from:Data(contentsOf:journal))
+    check(saved == SavedGuard(required:true,token:pf.token) && s.status.guardPersistenceError == nil,"A previously failed guard write was cached instead of retried")
+    let first = try FileManager.default.attributesOfItem(atPath:journal.path)[.systemFileNumber] as? NSNumber
+    s.tick()
+    let second = try FileManager.default.attributesOfItem(atPath:journal.path)[.systemFileNumber] as? NSNumber
+    check(first != nil && first == second,"An unchanged healthy tick rewrote the guard journal")
+    let restoredPF = GuardFake(), restored = newService(restoredPF,TunnelFake())
+    check(restored.guardRequired && restoredPF.active && restoredPF.token == pf.token && restored.status.guardPersistenceError == nil,"Restart did not restore the successfully persisted required state and token")
+    try FileManager.default.removeItem(at:journal)
+    try FileManager.default.createDirectory(at:journal,withIntermediateDirectories:true)
+    let stopped = s.handle(RPCRequest(command:"stop",settings:nil,network:nil))
+    check(stopped.ok && stopped.status.phase == .off && !pf.active && !engine.running && stopped.status.guardPersistenceError != nil,"Journal failure blocked Off or hid its outstanding disk error")
+    let recovered = s.handle(RPCRequest(command:"recover",settings:nil,network:nil))
+    check(recovered.ok && !pf.active && recovered.status.guardPersistenceError != nil,"Disk failure blocked emergency release or silently dismissed the warning")
+    try FileManager.default.removeItem(at:journal); s.tick()
+    let cleared = try JSONDecoder().decode(SavedGuard.self,from:Data(contentsOf:journal))
+    check(cleared == SavedGuard(required:false,token:nil) && s.status.guardPersistenceError == nil,"Clean Off did not retry persistence without another network change")
+}
+print("\(passed) service checks including honest guard-journal degradation and retry passed")
