@@ -11,15 +11,15 @@ extension Controller {
         page.addArrangedSubview(heading("Маршруты_"))
         page.addArrangedSubview(label(settings.routing.mode == .all ? "Весь интернет через VPN. Правила сохранены для переключения." : "Всё напрямую. Через VPN — только выбранные сервисы, домены и IP.",size:11,color:Palette.dim))
         if !serviceAvailable && !preview { page.addArrangedSubview(ActionButton("Установить новую VPN-службу…",primary:true) { [weak self] in self?.installService() }) }
-        let modes = stack(vertical:false,spacing:0); modes.distribution = .fillEqually
+        let modes = stack(vertical:false,spacing:8); modes.distribution = .fillEqually
         for (mode,title) in [(RoutingMode.all,"Всё через VPN"),(.rules,"По правилам")] {
-            modes.addArrangedSubview(ActionButton(title,primary:settings.routing.mode == mode) { [weak self] in guard let self = self else { return }; self.settings.routing.mode = mode; self.persistRouting() })
+            let button = ActionButton(title,primary:settings.routing.mode == mode) { [weak self] in guard let self = self else { return }; self.settings.routing.mode = mode; self.persistRouting() }; button.tracksSelection = true; modes.addArrangedSubview(button)
         }
-        page.addArrangedSubview(modes)
-        let search = NSSearchField(); search.placeholderString = "Сервис или домен…"; search.stringValue = routingQuery; search.font = NSFont.monospacedSystemFont(ofSize:12,weight:.regular); search.target = self; search.action = #selector(routingSearchChanged(_:)); search.sendsSearchStringImmediately = true; search.translatesAutoresizingMaskIntoConstraints = false; search.widthAnchor.constraint(greaterThanOrEqualToConstant:120).isActive = true; search.setContentHuggingPriority(.init(1),for:.horizontal); routingSearch = search
+        let controls = stack([modes,flexibleSpace()],vertical:false,spacing:0); modes.widthAnchor.constraint(equalToConstant:320).isActive = true; page.addArrangedSubview(controls)
+        let search = NSSearchField(); search.placeholderString = "Сервис или домен…"; search.stringValue = routingQuery; search.font = NSFont.monospacedSystemFont(ofSize:12,weight:.regular); search.target = self; search.action = #selector(routingSearchChanged(_:)); search.sendsSearchStringImmediately = true; search.translatesAutoresizingMaskIntoConstraints = false; search.widthAnchor.constraint(greaterThanOrEqualToConstant:120).isActive = true; search.setContentHuggingPriority(.init(1),for:.horizontal); search.controlSize = .large; search.heightAnchor.constraint(equalToConstant:28).isActive = true; routingSearch = search
         let toolbar = stack([search,ActionButton("+ Добавить",primary:true) { [weak self] in self?.addRoutingRule() }],vertical:false,spacing:10); page.addArrangedSubview(toolbar)
-        let fileActions = stack([ActionButton("Импорт") { [weak self] in self?.importRoutes() },ActionButton("Экспорт") { [weak self] in self?.exportRoutes() }],vertical:false,spacing:8); page.addArrangedSubview(fileActions)
-        let list = stack(spacing:routingAppearance == .catalog ? 12 : 0); routingList = list
+        let fileActions = stack([ActionButton("Импорт") { [weak self] in self?.importRoutes() },ActionButton("Экспорт") { [weak self] in self?.exportRoutes() }],vertical:false,spacing:8); fileActions.addArrangedSubview(flexibleSpace()); page.addArrangedSubview(fileActions)
+        let list = stack(spacing:routingAppearance == .catalog ? 12 : 8); routingList = list
         if settings.routing.rules.isEmpty {
             list.addArrangedSubview(label("Пока нет правил_",size:18)); list.addArrangedSubview(label("Добавь YouTube, Telegram или свой домен. Для сервиса приложение загрузит связанные домены из базы.",size:11,color:Palette.dim))
             list.addArrangedSubview(ActionButton("+ YouTube",primary:true) { [weak self] in self?.addRoutingRule(suggestion:"YouTube") })
@@ -71,20 +71,21 @@ extension Controller {
     }
     func serviceSymbol(_ id: String?) -> String { switch id { case "youtube":return "play.rectangle"; case "telegram":return "paperplane"; case "github":return "chevron.left.forwardslash.chevron.right"; case "openai":return "sparkles"; case "discord":return "bubble.left.and.bubble.right"; default:return id == nil ? "globe" : "network" } }
     func routingTile(_ rule: RoutingRule) -> NSView {
-        let card = NSView(); fill(card,color:Palette.panel); card.layer?.cornerRadius = 8; card.layer?.borderWidth = 1; card.layer?.borderColor = rule.id == routingSelectedID ? Palette.red.cgColor : Palette.line.cgColor
+        let card = NSView(); fill(card,color:Palette.panel); card.layer?.cornerRadius = 14; card.layer?.borderWidth = 1; card.layer?.borderColor = rule.id == routingSelectedID ? Palette.red.cgColor : Palette.line.cgColor
         let image = NSImageView(); image.image = NSImage(systemSymbolName:serviceSymbol(rule.serviceID),accessibilityDescription:rule.name); image.contentTintColor = rule.id == routingSelectedID ? Palette.red : Palette.ink; image.translatesAutoresizingMaskIntoConstraints = false; image.widthAnchor.constraint(equalToConstant:24).isActive = true; image.heightAnchor.constraint(equalToConstant:24).isActive = true
         let content = stack([image,ActionButton(rule.name) { [weak self] in self?.routingSelectedID = rule.id; self?.buildPage() },label(!rule.enabled ? "Выключено" : rule.destination == .vpn ? "Через VPN" : "Напрямую",size:11,color:rule.destination == .vpn ? Palette.green : Palette.dim)],spacing:8)
         content.arrangedSubviews[1].setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
         pin(content,inside:card,inset:14); return card
     }
     func routingDetail(_ rule: RoutingRule) -> NSView {
-        let card = NSView(); fill(card,color:Palette.panel); card.layer?.cornerRadius = routingAppearance == .workshop ? 2 : 7
+        let card = NSView(); fill(card,color:Palette.panel); card.layer?.cornerRadius = 14; card.layer?.borderWidth = 1; card.layer?.borderColor = Palette.line.cgColor
         let detail = stack(spacing:11)
         let image = NSImageView(); image.image = NSImage(systemSymbolName:serviceSymbol(rule.serviceID),accessibilityDescription:rule.name); image.contentTintColor = Palette.red; image.translatesAutoresizingMaskIntoConstraints = false; image.widthAnchor.constraint(equalToConstant:24).isActive = true; image.heightAnchor.constraint(equalToConstant:24).isActive = true
         detail.addArrangedSubview(stack([image,label(rule.name,size:16)],vertical:false,spacing:10)); detail.addArrangedSubview(label(rule.serviceID == nil ? "Своё правило" : "База / \(rule.allDomains.count) доменов · \(rule.allIPRanges.count) IP/подсетей",size:11,color:Palette.dim))
         let modes = stack(vertical:body.bounds.width < 550,spacing:6)
+        if modes.orientation == .horizontal { modes.distribution = .fillEqually }
         for (destination,title) in [(RouteDestination.vpn,"Через VPN"),(.direct,"Напрямую")] {
-            let button = ActionButton(title,primary:rule.destination == destination) { [weak self] in guard let self = self, let index = self.settings.routing.rules.firstIndex(where: { $0.id == rule.id }) else { return }; self.settings.routing.rules[index].destination = destination; self.persistRouting() }; button.font = NSFont.monospacedSystemFont(ofSize:11,weight:.regular); modes.addArrangedSubview(button)
+            let button = ActionButton(title,primary:rule.destination == destination) { [weak self] in guard let self = self, let index = self.settings.routing.rules.firstIndex(where: { $0.id == rule.id }) else { return }; self.settings.routing.rules[index].destination = destination; self.persistRouting() }; button.font = NSFont.monospacedSystemFont(ofSize:11,weight:.regular); button.tracksSelection = true; modes.addArrangedSubview(button)
         }
         detail.addArrangedSubview(modes)
         detail.addArrangedSubview(label("ДОМЕНЫ / С ПОДДОМЕНАМИ",size:10,color:Palette.dim))

@@ -5,17 +5,49 @@ import UniformTypeIdentifiers
 import UserNotifications
 import CryptoKit
 
+// UI tokens match the Android AutoTurn palettes without touching VPN state.
+enum UITheme: String, CaseIterable {
+    case dark, light, system
+    var title:String { switch self { case .dark:return "Тёмная"; case .light:return "Светлая"; case .system:return "Как в системе" } }
+}
 enum Palette {
-    static let bg = NSColor(calibratedRed:16/255, green:16/255, blue:16/255, alpha:1)
-    static let panel = NSColor(calibratedRed:24/255, green:24/255, blue:24/255, alpha:1)
-    static let ink = NSColor(calibratedRed:232/255, green:228/255, blue:217/255, alpha:1)
-    static let dim = NSColor(calibratedRed:170/255, green:167/255, blue:159/255, alpha:1)
-    static let red = NSColor(calibratedRed:240/255, green:68/255, blue:62/255, alpha:1)
-    static let green = NSColor(calibratedRed:140/255, green:219/255, blue:173/255, alpha:1)
-    static let line = NSColor(calibratedWhite:0.21, alpha:1)
+    static private(set) var isLight = false
+    static func resolve(_ theme:UITheme) -> Bool {
+        switch theme {
+        case .dark:return false
+        case .light:return true
+        case .system:return NSApp.effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .aqua
+        }
+    }
+    static func apply(_ theme:UITheme) { isLight = resolve(theme) }
+    static var appearance:NSAppearance? { NSAppearance(named:isLight ? .aqua : .darkAqua) }
+    static func color(_ hex:UInt32) -> NSColor { NSColor(srgbRed:CGFloat((hex>>16)&255)/255,green:CGFloat((hex>>8)&255)/255,blue:CGFloat(hex&255)/255,alpha:1) }
+    static var bg:NSColor { color(isLight ? 0xF5F2EB : 0x101010) }
+    static var panel:NSColor { color(isLight ? 0xEEEBE4 : 0x181818) }
+    static var ink:NSColor { color(isLight ? 0x191918 : 0xE8E4D9) }
+    static var dim:NSColor { color(isLight ? 0x68645D : 0xAAA79F) }
+    static var red:NSColor { color(isLight ? 0xCF332D : 0xF0443E) }
+    static var green:NSColor { color(isLight ? 0x296744 : 0x8CDBAD) }
+    static var line:NSColor { color(isLight ? 0xD5D0C7 : 0x353535) }
+    static var selected:NSColor { color(isLight ? 0xE5E0D5 : 0x242220) }
+    static var onAccent:NSColor { isLight ? .white : bg }
+}
+private enum Design {
+    static let radius:CGFloat = 11
+    static let cardRadius:CGFloat = 16
+    static func mono(_ size:CGFloat,weight:NSFont.Weight = .medium) -> NSFont { NSFont.monospacedSystemFont(ofSize:size,weight:weight) }
+    static func display(_ size:CGFloat) -> NSFont { NSFont.systemFont(ofSize:size,weight:.black) }
+}
+func card(_ content:NSView,inset:CGFloat = 16) -> NSView {
+    let view = NSView(); fill(view,color:Palette.panel); view.layer?.cornerRadius = Design.cardRadius
+    view.layer?.borderWidth = 1; view.layer?.borderColor = Palette.line.cgColor
+    pin(content,inside:view,inset:inset); return view
+}
+func flexibleSpace() -> NSView {
+    let view = NSView(); view.setContentHuggingPriority(.init(1),for:.horizontal); view.setContentCompressionResistancePriority(.init(1),for:.horizontal); return view
 }
 func label(_ text: String, size: CGFloat = 12, color: NSColor = Palette.ink) -> NSTextField {
-    let field = NSTextField(wrappingLabelWithString:text); field.font = NSFont.monospacedSystemFont(ofSize:size,weight:.regular); field.textColor = color; field.isSelectable = false; return field
+    let field = NSTextField(wrappingLabelWithString:text); field.font = Design.mono(size,weight:.regular); field.textColor = color; field.isSelectable = false; return field
 }
 func stack(_ views: [NSView] = [], vertical: Bool = true, spacing: CGFloat = 12) -> NSStackView {
     let s = NSStackView(views:views); s.orientation = vertical ? .vertical : .horizontal; s.alignment = vertical ? .leading : .centerY; s.spacing = spacing; s.distribution = .fill; s.translatesAutoresizingMaskIntoConstraints = false; s.setContentHuggingPriority(.init(1),for:.horizontal); s.setContentHuggingPriority(.init(1),for:.vertical); return s
@@ -30,7 +62,7 @@ final class ActionButton: NSButton {
     var tabStyle = false
     var rowStyle = false
     var menuStyle = false
-    var cornerRadius: CGFloat = 0
+    var cornerRadius: CGFloat = Design.radius
     var creamPrimary = false
     var menuIcon: String?
     var profileSubtitle: String?
@@ -39,7 +71,7 @@ final class ActionButton: NSButton {
     init(_ text: String, primary: Bool = false, action: @escaping () -> Void) {
         self.primary = primary
         super.init(frame:.zero); title = text; actionBlock = action; target = self; self.action = #selector(invokeAction)
-        isBordered = false; font = NSFont.monospacedSystemFont(ofSize:12,weight:.regular)
+        isBordered = false; font = Design.mono(12)
         translatesAutoresizingMaskIntoConstraints = false
         setContentHuggingPriority(.defaultHigh,for:.horizontal)
         setContentCompressionResistancePriority(.required,for:.horizontal)
@@ -50,45 +82,56 @@ final class ActionButton: NSButton {
         else if tracksSelection { setAccessibilityValue(primary ? "Выбрано" : "Не выбрано") }
         if tracksSelection { setAccessibilitySelected(primary) }
     }
-    override var intrinsicContentSize: NSSize { NSSize(width:ceil((title as NSString).size(withAttributes:[.font:font!]).width)+28,height:menuStyle ? 30 : 38) }
+    override var intrinsicContentSize: NSSize { NSSize(width:ceil((title as NSString).size(withAttributes:[.font:font!]).width)+26,height:menuStyle ? 30 : 38) }
     override func draw(_ dirtyRect: NSRect) {
         let rect = bounds.insetBy(dx:0.5,dy:0.5)
+        let background:NSColor, border:NSColor?, textColor:NSColor
         if tabStyle {
-            if primary { Palette.red.setFill(); NSRect(x:0,y:bounds.height-2,width:bounds.width,height:2).fill() }
+            background = primary ? Palette.selected : Palette.bg; border = nil; textColor = primary ? Palette.ink : Palette.dim
         } else if rowStyle {
-            (primary ? Palette.panel : Palette.bg).setFill(); rect.fill()
-            if primary { Palette.red.setFill(); NSRect(x:0,y:0,width:2,height:bounds.height).fill() }
-            Palette.line.setFill(); NSRect(x:0,y:bounds.height-1,width:bounds.width,height:1).fill()
+            background = primary ? Palette.selected : Palette.panel; border = primary ? Palette.red : Palette.line; textColor = Palette.ink
         } else if menuStyle {
-            Palette.bg.setFill(); rect.fill()
+            background = Palette.bg; border = nil; textColor = Palette.ink
+        } else if !isEnabled {
+            background = Palette.panel; border = Palette.line; textColor = Palette.dim
+        } else if primary {
+            background = creamPrimary ? Palette.ink : Palette.red; border = background; textColor = creamPrimary ? Palette.bg : Palette.onAccent
         } else {
-            (primary ? (creamPrimary ? Palette.ink : Palette.red) : Palette.panel).setFill()
-            let shape = NSBezierPath(roundedRect:rect,xRadius:cornerRadius,yRadius:cornerRadius); shape.fill()
-            (primary ? (creamPrimary ? Palette.ink : Palette.red) : Palette.line).setStroke(); shape.stroke()
+            background = Palette.panel; border = Palette.line; textColor = Palette.ink
         }
-        let textColor = !isEnabled ? Palette.dim : rowStyle || menuStyle ? Palette.ink : tabStyle ? (primary ? Palette.ink : Palette.dim) : primary ? Palette.bg : Palette.ink
-        let attributes: [NSAttributedString.Key:Any] = [.font:font!, .foregroundColor:textColor]
-        let size = (title as NSString).size(withAttributes:attributes)
+        let radius = tabStyle || rowStyle ? Design.radius : cornerRadius
+        let shape = NSBezierPath(roundedRect:rect,xRadius:radius,yRadius:radius)
+        background.setFill(); shape.fill()
+        if let border = border { border.setStroke(); shape.lineWidth = 1; shape.stroke() }
+        if tabStyle && primary {
+            Palette.red.setFill(); NSBezierPath(roundedRect:NSRect(x:bounds.midX-12,y:isFlipped ? bounds.height-6 : 4,width:24,height:3),xRadius:1.5,yRadius:1.5).fill()
+        }
+        let attributes: [NSAttributedString.Key:Any] = [.font:font!, .foregroundColor:isEnabled ? textColor : Palette.dim]
+        let titleSize = (title as NSString).size(withAttributes:attributes)
+        let paragraph = NSMutableParagraphStyle(); paragraph.lineBreakMode = .byTruncatingTail
         if let subtitle = profileSubtitle {
-            let paragraph = NSMutableParagraphStyle(); paragraph.lineBreakMode = .byTruncatingTail
             let state = profileState ?? "резерв"
-            let stateAttributes: [NSAttributedString.Key:Any] = [.font:NSFont.monospacedSystemFont(ofSize:11,weight:.regular),.foregroundColor:primary ? Palette.green : Palette.dim]
+            let stateAttributes: [NSAttributedString.Key:Any] = [.font:Design.mono(10,weight:.regular),.foregroundColor:state == "активен" ? Palette.green : Palette.dim]
             let stateWidth = (state as NSString).size(withAttributes:stateAttributes).width
-            (profileMark as NSString).draw(at:NSPoint(x:8,y:18),withAttributes:attributes)
-            (title as NSString).draw(in:NSRect(x:32,y:9,width:max(20,bounds.width-48-stateWidth),height:18),withAttributes:[.font:font!,.foregroundColor:Palette.ink,.paragraphStyle:paragraph])
-            (subtitle as NSString).draw(at:NSPoint(x:32,y:28),withAttributes:[.font:NSFont.monospacedSystemFont(ofSize:11,weight:.regular),.foregroundColor:Palette.dim])
-            (state as NSString).draw(at:NSPoint(x:bounds.width-8-stateWidth,y:19),withAttributes:stateAttributes)
+            let textLeft:CGFloat = 30, textRight = max(textLeft+20,bounds.width-stateWidth-25)
+            let titleY = isFlipped ? bounds.midY-17 : bounds.midY+1
+            let subtitleY = isFlipped ? bounds.midY+2 : bounds.midY-16
+            (profileMark as NSString).draw(at:NSPoint(x:11,y:(bounds.height-titleSize.height)/2),withAttributes:[.font:font!,.foregroundColor:primary ? Palette.red : Palette.dim])
+            (title as NSString).draw(in:NSRect(x:textLeft,y:titleY,width:max(20,textRight-textLeft),height:17),withAttributes:[.font:font!,.foregroundColor:Palette.ink,.paragraphStyle:paragraph])
+            (subtitle as NSString).draw(in:NSRect(x:textLeft,y:subtitleY,width:max(20,bounds.width-textLeft-12),height:14),withAttributes:[.font:Design.mono(10,weight:.regular),.foregroundColor:Palette.dim,.paragraphStyle:paragraph])
+            (state as NSString).draw(at:NSPoint(x:bounds.width-stateWidth-12,y:titleY+2),withAttributes:stateAttributes)
         } else {
-            var x = rowStyle ? 12 : menuStyle ? 5 : (bounds.width-size.width)/2
+            var x:CGFloat = rowStyle ? 12 : 7
             if let name = menuIcon, let image = NSImage(systemSymbolName:name,accessibilityDescription:nil) {
                 let icon = NSImage(size:NSSize(width:14,height:14),flipped:false) { r in
                     image.draw(in:r); Palette.ink.setFill(); r.fill(using:.sourceAtop); return true
                 }
-                icon.draw(in:NSRect(x:5,y:(bounds.height-14)/2,width:14,height:14)); x = 28
+                icon.draw(in:NSRect(x:7,y:(bounds.height-14)/2,width:14,height:14)); x = 28
             }
-            (title as NSString).draw(at:NSPoint(x:x,y:(bounds.height-size.height)/2),withAttributes:attributes)
+            paragraph.alignment = rowStyle || menuStyle || menuIcon != nil ? .left : .center
+            (title as NSString).draw(in:NSRect(x:x,y:(bounds.height-titleSize.height)/2+(tabStyle && primary ? (isFlipped ? -2 : 2) : 0),width:max(1,bounds.width-x-7),height:titleSize.height+1),withAttributes:[.font:font!,.foregroundColor:isEnabled ? textColor : Palette.dim,.paragraphStyle:paragraph])
         }
-        if window?.firstResponder === self { Palette.ink.setStroke(); NSBezierPath(rect:bounds.insetBy(dx:3,dy:3)).stroke() }
+        if window?.firstResponder === self { Palette.red.setStroke(); let focus = NSBezierPath(roundedRect:bounds.insetBy(dx:3,dy:3),xRadius:8,yRadius:8); focus.lineWidth = 2; focus.stroke() }
     }
     required init?(coder:NSCoder) { fatalError() }
     @objc private func invokeAction() { actionBlock?() }
@@ -99,6 +142,17 @@ final class PixelMark: NSView {
         for row in 0..<3 { for column in 0..<3 where row != 1 || column != 1 {
             NSRect(x:CGFloat(column)*9,y:CGFloat(row)*9,width:7,height:7).fill()
         } }
+    }
+}
+// A static, state-based visual accent, not a traffic/throughput chart.
+final class ConnectionSignal: NSView {
+    var phase:Phase = .setup { didSet { needsDisplay = true } }
+    override func draw(_ dirtyRect:NSRect) {
+        super.draw(dirtyRect)
+        let count = 12, gap:CGFloat = 4, item = max(1,(bounds.width-CGFloat(count-1)*gap)/CGFloat(count))
+        let color = phase == .connected ? Palette.green : [.connecting,.recovering,.error].contains(phase) ? Palette.red : Palette.line
+        color.setFill()
+        for i in 0..<count { NSBezierPath(roundedRect:NSRect(x:CGFloat(i)*(item+gap),y:2,width:item,height:7),xRadius:3,yRadius:3).fill() }
     }
 }
 final class FlippedDocument: NSView { override var isFlipped: Bool { true } }
@@ -123,7 +177,7 @@ final class StackScroll: NSScrollView {
         items.frame = NSRect(x:0,y:0,width:width,height:height)
     }
 }
-func heading(_ text:String) -> NSTextField { let field = label(text,size:27); paintHeading(field,text); return field }
+func heading(_ text:String) -> NSTextField { let field = label(text,size:31); field.font = Design.display(31); paintHeading(field,text); return field }
 func paintHeading(_ field:NSTextField,_ text:String) {
     let attributed = NSMutableAttributedString(string:text,attributes:[.font:field.font!, .foregroundColor:Palette.ink])
     if text.hasSuffix("_") { attributed.addAttribute(.foregroundColor,value:Palette.red,range:NSRange(location:(text as NSString).length-1,length:1)) }
@@ -140,24 +194,28 @@ final class ConsoleSurface: ProfileDropView {
         fill(self)
     }
     required init?(coder:NSCoder) { fatalError() }
+    // Full-size content only paints the background behind AppKit's native
+    // title bar. All interactive content starts below its safe layout rect.
+    var titlebarInset:CGFloat { max(0,bounds.height-(window?.contentLayoutRect.height ?? bounds.height)) }
     override func layout() {
         super.layout()
-        header.frame = NSRect(x:24,y:0,width:bounds.width-48,height:90)
+        let top = titlebarInset
+        header.frame = NSRect(x:24,y:top,width:bounds.width-48,height:76)
         if sidebarAppearance {
-            navigation.frame = NSRect(x:18,y:110,width:158,height:bounds.height-170)
-            content.frame = NSRect(x:204,y:112,width:bounds.width-228,height:max(400,bounds.height-182))
+            navigation.frame = NSRect(x:18,y:top+94,width:158,height:max(0,bounds.height-top-150))
+            content.frame = NSRect(x:204,y:top+96,width:bounds.width-228,height:max(0,bounds.height-top-154))
         } else {
-            navigation.frame = NSRect(x:24,y:90,width:bounds.width-48,height:48)
-            content.frame = NSRect(x:24,y:162,width:bounds.width-48,height:max(400,bounds.height-232))
+            navigation.frame = NSRect(x:24,y:top+78,width:bounds.width-48,height:48)
+            content.frame = NSRect(x:24,y:top+144,width:bounds.width-48,height:max(0,bounds.height-top-206))
         }
-        bottom.frame = NSRect(x:24,y:bounds.height-46,width:bounds.width-48,height:46)
+        bottom.frame = NSRect(x:24,y:bounds.height-42,width:bounds.width-48,height:42)
     }
     override func draw(_ dirtyRect:NSRect) {
         super.draw(dirtyRect)
-        Palette.line.setFill()
-        for y in [CGFloat(90),bounds.height-46] { NSRect(x:0,y:y,width:bounds.width,height:1).fill() }
-        if sidebarAppearance { NSRect(x:186,y:90,width:1,height:bounds.height-136).fill() }
-        else { NSRect(x:0,y:138,width:bounds.width,height:1).fill() }
+        Palette.line.setFill(); let top = titlebarInset
+        for y in [top+76,bounds.height-42] { NSRect(x:0,y:y,width:bounds.width,height:1).fill() }
+        if sidebarAppearance { NSRect(x:186,y:top+76,width:1,height:max(0,bounds.height-top-118)).fill() }
+        else { NSRect(x:0,y:top+126,width:bounds.width,height:1).fill() }
     }
 
 }
@@ -236,9 +294,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
     var testConsoleAppearance: ConsoleAppearance?
     var consoleAppearance: ConsoleAppearance { testConsoleAppearance ?? ConsoleAppearance(rawValue:UserDefaults.standard.string(forKey:"appearance.console") ?? "") ?? .console }
     var testMenuAppearance: MenuAppearance?
+    var uiTheme:UITheme = {
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of:"--preview-theme"), i+1 < args.count, let theme = UITheme(rawValue:args[i+1]) { return theme }
+        return UITheme(rawValue:UserDefaults.standard.string(forKey:"appearance.theme") ?? "dark") ?? .dark
+    }()
     var menuAppearance: MenuAppearance { testMenuAppearance ?? MenuAppearance(rawValue:UserDefaults.standard.string(forKey:"appearance.menu") ?? "") ?? .instrument }
     var homeDraft: TrustedSSIDList?
     var homeRows: NSStackView?
+    weak var homeEntryField:NSTextField?
     var homeDraftMessage: NSTextField?
     var homeSaveButton: ActionButton?
     var homeNetworkLabel:NSTextField?
@@ -266,11 +330,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
     var recoveringNetwork = false
     var timer: Timer?, connectionTitle: NSTextField?, connectionMessage: NSTextField?, connectionNetwork: NSTextField?, connectionProfile: NSTextField?, connectionGuard: NSTextField?
     let liveNetworkTest = CommandLine.arguments.contains("--live-network-test")
+    var connectionSignal:ConnectionSignal?, connectionSignalLabel:NSTextField?
     var testExitCode: Int32 = 0
     var testTimer: Timer?
     let preview = CommandLine.arguments.contains("--render-preview") || CommandLine.arguments.contains("--ui-self-check")
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        Palette.apply(uiTheme)
         setup.loadingKeychain = !preview
         if let icon = ApplicationArtwork.icon { NSApp.applicationIconImage = icon }
         if !preview { settingsReadError = "Проверяем доступ к сохранённым профилям…"; updater.restoreCandidate() }
@@ -282,6 +348,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         refresh()
         timer = Timer(timeInterval:1,repeats:true) { [weak self] _ in
             guard let self = self else { return }
+            self.refreshThemeIfNeeded()
             if self.popover.isShown || self.observeLiveNetwork || Date().timeIntervalSince(self.lastStatusRefresh) >= 5 { self.refresh() }
             if Date().timeIntervalSince(self.setup.lastRead) >= 15 { self.auditSetup() }
             self.drainProfileImports()
@@ -315,25 +382,55 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         }
     }
     func buildWindow() {
-        window = NSWindow(contentRect:NSRect(x:0,y:0,width:760,height:700),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
-        window.title = "AutoTurn / Пульт"; window.contentMinSize = NSSize(width:700,height:700); window.delegate = self; window.isReleasedWhenClosed = false; window.appearance = NSAppearance(named:.darkAqua); window.backgroundColor = Palette.bg
-        let container = ConsoleSurface(frame:NSRect(x:0,y:0,width:760,height:700)); window.contentView = container
+        window = NSWindow(contentRect:NSRect(x:0,y:0,width:760,height:700),styleMask:[.titled,.closable,.miniaturizable,.resizable,.fullSizeContentView],backing:.buffered,defer:false)
+        window.title = "AutoTurn / Пульт"; window.contentMinSize = NSSize(width:700,height:700); window.delegate = self; window.isReleasedWhenClosed = false
+        window.titlebarAppearsTransparent = true; window.titleVisibility = .visible
+        buildChrome(); buildPage(); window.center()
+    }
+    func buildChrome() {
+        window.appearance = Palette.appearance; window.backgroundColor = Palette.bg
+        let size = window.contentView?.bounds.size ?? NSSize(width:760,height:700)
+        let container = ConsoleSurface(frame:NSRect(origin:.zero,size:size)); window.contentView = container
         container.dropped = { [weak self] files in self?.acceptProfileDrop(files) ?? false }
-        let mark = NSImageView(frame:.zero); mark.image = ApplicationArtwork.icon; mark.imageScaling = .scaleProportionallyUpOrDown; mark.translatesAutoresizingMaskIntoConstraints = false
-        mark.widthAnchor.constraint(equalToConstant:33).isActive = true; mark.heightAnchor.constraint(equalToConstant:33).isActive = true
+        let mark = PixelMark(frame:.zero); mark.translatesAutoresizingMaskIntoConstraints = false
+        mark.widthAnchor.constraint(equalToConstant:25).isActive = true; mark.heightAnchor.constraint(equalToConstant:25).isActive = true
         let word = label("AUTOTURN_",size:23)
-        let wordText = NSMutableAttributedString(string:"AUTOTURN",attributes:[.font:NSFont.monospacedSystemFont(ofSize:20,weight:.medium),.foregroundColor:Palette.ink])
-        wordText.append(NSAttributedString(string:"_",attributes:[.font:NSFont.monospacedSystemFont(ofSize:20,weight:.medium),.foregroundColor:Palette.red])); word.attributedStringValue = wordText
-        let identity = stack([word,label("HL100 / VPN CLIENT",size:11,color:Palette.dim)],spacing:4)
+        let brandFont = NSFont.systemFont(ofSize:23,weight:.semibold)
+        let wordText = NSMutableAttributedString(string:"AUTO",attributes:[.font:brandFont,.foregroundColor:Palette.ink])
+        wordText.append(NSAttributedString(string:"TURN_",attributes:[.font:brandFont,.foregroundColor:Palette.red])); word.attributedStringValue = wordText
+        let identity = stack([word,label("HL100 / VPN CLIENT",size:10,color:Palette.dim)],spacing:3)
         let spacer = NSView(); spacer.setContentHuggingPriority(.init(1),for:.horizontal)
-        let edition = label("AMNEZIAWG 3.1\nINTEL + APPLE SILICON",size:11,color:Palette.dim); edition.alignment = .right
+        let edition = label("AMNEZIAWG 3.1  /  MACOS",size:10,color:Palette.dim); edition.alignment = .right
         let brand = stack([mark,identity,spacer,edition],vertical:false,spacing:14); pin(brand,inside:container.header,inset:0)
         navigation = stack(vertical:false,spacing:10); pin(navigation!,inside:container.navigation,inset:0)
         body = container.content
         let credit = stack([label("powered by",size:11,color:Palette.dim),label("LENCHA_",size:11,color:Palette.red)],vertical:false,spacing:7)
         footer = label("ПОДГОТОВКА",size:11,color:Palette.dim)
         let foot = stack([credit,NSView(),label(applicationVersion,size:10,color:Palette.dim),NSView(),footer],vertical:false); pin(foot,inside:container.bottom,inset:0)
-        buildPage(); window.center()
+        window.contentView?.layoutSubtreeIfNeeded()
+    }
+    func refreshThemeIfNeeded() {
+        guard NSApp.modalWindow == nil, Palette.resolve(uiTheme) != Palette.isLight else { return }
+        applyTheme(uiTheme,save:false)
+    }
+    func applyTheme(_ theme:UITheme,save:Bool = true) {
+        uiTheme = theme
+        if save && !preview { UserDefaults.standard.set(theme.rawValue,forKey:"appearance.theme") }
+        let entryDraft = homeEntryField?.currentEditor()?.string ?? homeEntryField?.stringValue
+        let editingHomeEntry = homeEntryField?.currentEditor() != nil
+        let scrollPosition = (body.subviews.first as? StackScroll)?.contentView.bounds.origin
+        Palette.apply(theme)
+        buildChrome(); buildPage(); updateStatus()
+        if let entryDraft = entryDraft { homeEntryField?.stringValue = entryDraft }
+        if editingHomeEntry, let entry = homeEntryField { window.makeFirstResponder(entry) }
+        if let position = scrollPosition, let scroll = body.subviews.first as? StackScroll {
+            window.contentView?.layoutSubtreeIfNeeded(); scroll.contentView.scroll(to:position); scroll.reflectScrolledClipView(scroll.contentView)
+        }
+        if let panel = setup.window {
+            panel.appearance = Palette.appearance; panel.backgroundColor = Palette.bg
+            if panel.isVisible { setup.rendered = ""; presentSetupIfNeeded() }
+        }
+        renderedMenuRevision = ""; refreshOpenMenu()
     }
     func buildNavigation() {
         guard let nav = navigation else { return }
@@ -345,7 +442,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         nav.arrangedSubviews.forEach { nav.removeArrangedSubview($0); $0.removeFromSuperview() }
         for name in ["Соединение","Профили","Маршруты","Домашняя сеть","События","Настройки"] {
             let button = ActionButton(name == "Профили" ? "Профили \(settings.profiles.count)" : name == "Домашняя сеть" ? "Дом" : name,primary:tab == name) { [weak self] in self?.selectTab(name) }
-            button.tabStyle = true; button.tracksSelection = true; if sidebar { button.widthAnchor.constraint(equalToConstant:158).isActive = true }; button.font = NSFont.monospacedSystemFont(ofSize:10,weight:.regular); nav.addArrangedSubview(button)
+            button.tabStyle = true; button.tracksSelection = true; if sidebar { button.widthAnchor.constraint(equalToConstant:158).isActive = true }; button.font = NSFont.systemFont(ofSize:11,weight:tab == name ? .semibold : .medium); nav.addArrangedSubview(button)
         }
         nav.addArrangedSubview(NSView())
         if let release = updater.candidate {
@@ -365,11 +462,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
     func buildPage() {
         renderedStatusRevision = ""
         buildNavigation()
-        body.subviews.forEach { $0.removeFromSuperview() }; page = stack(spacing:10); let scroll = StackScroll(page); pin(scroll,inside:body,inset:0)
+        window.contentView?.layoutSubtreeIfNeeded()
+        body.subviews.forEach { $0.removeFromSuperview() }; page = stack(spacing:12); let scroll = StackScroll(page); pin(scroll,inside:body,inset:0)
         consoleProfileButtons = []; consoleEventsField = nil; connectionCheckField = nil
-        homeRows = nil; homeDraftMessage = nil; homeSaveButton = nil; homeNetworkLabel = nil
+        homeRows = nil; homeEntryField = nil; homeDraftMessage = nil; homeSaveButton = nil; homeNetworkLabel = nil
         eventsLogField = nil; eventsScroll = nil
-        connectionTitle = nil; connectionMessage = nil; connectionNetwork = nil; connectionProfile = nil; connectionGuard = nil
+        connectionTitle = nil; connectionMessage = nil; connectionNetwork = nil; connectionProfile = nil; connectionGuard = nil; connectionSignal = nil; connectionSignalLabel = nil
         if profileImports.count > 0 { page.addArrangedSubview(label("Профилей в очереди: \(profileImports.count). Импорт начнётся после текущей операции и проверки доступа.",size:11,color:Palette.green)) }
         if let error = settingsReadError {
             page.addArrangedSubview(label(setup.loadingKeychain ? "Читаем сохранённые профили_" : "Связка ключей недоступна_",size:22))
@@ -391,45 +489,55 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
     func connectionPage() {
         let appearance = consoleAppearance
         let left = stack(spacing:12), right = stack(spacing:10)
-        let rightCard = NSView(); fill(rightCard,color:Palette.panel); rightCard.layer?.cornerRadius = 4; pin(right,inside:rightCard,inset:18)
-        let panels = stack([left,rightCard],vertical:false,spacing:28); panels.alignment = .top
+        let rightCard = card(right,inset:16)
+        let panels = stack([left,rightCard],vertical:false,spacing:20); panels.alignment = .top
         let narrow = appearance == .workspace
         if !narrow { rightCard.widthAnchor.constraint(equalToConstant:258).isActive = true }
         left.setContentHuggingPriority(.init(1),for:.horizontal)
         let hero = stack(spacing:9)
-        hero.addArrangedSubview(label("CONNECTION / AMNEZIAWG",size:10,color:appearance == .contrast ? Palette.panel : Palette.dim))
-        connectionTitle = heading(titleForStatus()); connectionTitle?.font = NSFont.monospacedSystemFont(ofSize:32,weight:.medium); paintHeading(connectionTitle!,titleForStatus()); connectionMessage = label(connectionDescription(),size:11,color:Palette.dim)
+        hero.addArrangedSubview(label("[ 01 / CONNECTION ]",size:11,color:appearance == .contrast ? Palette.panel : Palette.red))
+        connectionTitle = heading(titleForStatus()); connectionTitle?.font = Design.display(36); paintHeading(connectionTitle!,titleForStatus()); connectionMessage = label(connectionDescription(),size:12,color:Palette.dim)
         if appearance == .contrast {
-            connectionTitle?.font = NSFont.systemFont(ofSize:29,weight:.semibold)
+            connectionTitle?.font = Design.display(34)
             connectionTitle?.textColor = Palette.bg; connectionMessage?.textColor = Palette.panel
         }
-        hero.addArrangedSubview(connectionTitle!); hero.addArrangedSubview(connectionMessage!); let mode = modeButtons(); mode.widthAnchor.constraint(equalToConstant:276).isActive = true; hero.addArrangedSubview(mode)
+        hero.addArrangedSubview(connectionTitle!); connectionTitle?.widthAnchor.constraint(equalTo:hero.widthAnchor).isActive = true
+        hero.addArrangedSubview(connectionMessage!); connectionMessage?.widthAnchor.constraint(equalTo:hero.widthAnchor).isActive = true
+        let mode = modeButtons(); mode.widthAnchor.constraint(equalToConstant:294).isActive = true; hero.addArrangedSubview(mode)
         if appearance == .contrast {
-            let card = NSView(); fill(card,color:Palette.ink); card.layer?.cornerRadius = 10
+            let card = NSView(); fill(card,color:Palette.ink); card.layer?.cornerRadius = Design.cardRadius
             pin(hero,inside:card,inset:18); left.addArrangedSubview(card); card.widthAnchor.constraint(equalTo:left.widthAnchor).isActive = true
         } else { left.addArrangedSubview(hero); hero.widthAnchor.constraint(equalTo:left.widthAnchor).isActive = true }
         connectionNetwork = label(networkDescription(),size:11); connectionProfile = label(profileDescription(),size:11)
         connectionGuard = label(directAccessDescription(),size:11,color:guardColor())
         connectionCheckField = label(verificationDescription(),size:11)
-        let facts = stack(spacing:18)
+        let facts = stack(spacing:14)
+        let badge = label(signalDescription(),size:10,color:signalColor()); connectionSignalLabel = badge
+        let signalHeader = stack([label("LINK / СОСТОЯНИЕ",size:10,color:Palette.dim),flexibleSpace(),badge],vertical:false,spacing:6)
+        facts.addArrangedSubview(signalHeader); signalHeader.widthAnchor.constraint(equalTo:facts.widthAnchor).isActive = true
+        let indicator = ConnectionSignal(frame:.zero); indicator.phase = displayPhase; connectionSignal = indicator
+        facts.addArrangedSubview(indicator); indicator.heightAnchor.constraint(equalToConstant:11).isActive = true; indicator.widthAnchor.constraint(equalTo:facts.widthAnchor).isActive = true
+        let separator = line(); facts.addArrangedSubview(separator); separator.widthAnchor.constraint(equalTo:facts.widthAnchor).isActive = true
         func cell(_ name:String,_ value:NSTextField) -> NSStackView {
-            let cell = stack([label(name,size:9,color:Palette.dim),value],spacing:8)
+            let cell = stack([label(name,size:10,color:Palette.dim),value],spacing:5)
+            value.widthAnchor.constraint(equalTo:cell.widthAnchor).isActive = true
             cell.setContentHuggingPriority(.init(1),for:.horizontal); return cell
         }
         for pair in [[cell("СЕТЬ",connectionNetwork!),cell("ПРОФИЛЬ",connectionProfile!)],[cell("ПРОВЕРКА",connectionCheckField!),cell("ПРЯМОЙ ДОСТУП",connectionGuard!)]] {
             let row = stack(pair,vertical:false,spacing:18); row.distribution = .fillEqually; row.alignment = .top
             facts.addArrangedSubview(row); row.widthAnchor.constraint(equalTo:facts.widthAnchor).isActive = true
         }
-        left.addArrangedSubview(facts); facts.widthAnchor.constraint(equalTo:left.widthAnchor).isActive = true
+        let details = card(facts,inset:14); left.addArrangedSubview(details); details.widthAnchor.constraint(equalTo:left.widthAnchor).isActive = true
         let check = ActionButton(checkingConnection ? "Проверяем HTTPS…" : "Проверить связь",primary:true) { [weak self] in self?.command("check") }; check.isEnabled = serviceAvailable && !checkingConnection
         let next = ActionButton("Следующий профиль ↗") { [weak self] in self?.command("next") }; next.isEnabled = serviceAvailable && settings.profiles.count > 1
         check.font = NSFont.monospacedSystemFont(ofSize:11,weight:.regular); next.font = check.font
         let actions = narrow ? stack([check,next],spacing:8) : stack([check,next],vertical:false,spacing:8)
         left.addArrangedSubview(actions)
+        if !narrow { actions.distribution = .fillEqually; actions.widthAnchor.constraint(equalTo:left.widthAnchor).isActive = true }
         left.addArrangedSubview(ActionButton("Восстановить обычный интернет") { [weak self] in self?.emergencyRestore() })
         if !serviceAvailable { left.addArrangedSubview(ActionButton("Установить VPN-службу…") { [weak self] in self?.installService() }) }
         left.addArrangedSubview(label("При сбое — резерв по порядку. VPN-направления защищены от прямого доступа при работающей блокировке.",size:10,color:Palette.dim))
-        right.addArrangedSubview(label("ПРОФИЛИ / ПО ПОРЯДКУ",size:10,color:Palette.dim))
+        right.addArrangedSubview(label("ПРОФИЛИ / ПО ПОРЯДКУ",size:10,color:Palette.red))
         for profile in settings.profiles.prefix(3) {
             let current = profile.id == (status.profileID ?? settings.selectedID)
             let button = ActionButton(String(profile.name.prefix(19)),primary:current) { [weak self] in self?.requestProfileSwitch(profile) }
@@ -438,9 +546,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
             button.heightAnchor.constraint(equalToConstant:50).isActive = true; button.widthAnchor.constraint(equalTo:right.widthAnchor).isActive = true
             consoleProfileButtons.append((profile,button))
         }
-        let add = ActionButton("+ Добавить профиль",primary:settings.profiles.isEmpty) { [weak self] in self?.importProfile() }; right.addArrangedSubview(add)
+        let add = ActionButton("+ Добавить профиль",primary:settings.profiles.isEmpty) { [weak self] in self?.importProfile() }; right.addArrangedSubview(add); add.widthAnchor.constraint(equalTo:right.widthAnchor).isActive = true
         right.addArrangedSubview(line()); right.addArrangedSubview(label("ПОСЛЕДНИЕ СОБЫТИЯ",size:10,color:Palette.dim))
-        consoleEventsField = label(status.events.suffix(2).joined(separator:"\n"),size:10,color:Palette.dim); right.addArrangedSubview(consoleEventsField!)
+        consoleEventsField = label(status.events.isEmpty ? "Пока нет событий" : status.events.suffix(2).joined(separator:"\n"),size:10,color:Palette.dim); right.addArrangedSubview(consoleEventsField!)
         if appearance == .contrast {
             left.removeArrangedSubview(left.arrangedSubviews.first!); let card = left.subviews.first { $0.subviews.contains(hero) }!
             left.constraints.filter { $0.firstItem === card || $0.secondItem === card }.forEach { $0.isActive = false }; card.removeFromSuperview(); page.addArrangedSubview(card); card.widthAnchor.constraint(equalTo:page.widthAnchor).isActive = true
@@ -451,7 +559,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         } else { page.addArrangedSubview(panels) }
     }
     func modeButtons() -> NSStackView {
-        let modes = stack(vertical:false,spacing:0)
+        let modes = stack(vertical:false,spacing:6)
         for (mode,title) in [(Mode.auto,"Авто"),(.on,"Включить"),(.off,"Выключить")] {
             let button = ActionButton(title,primary:settings.mode == mode) { [weak self] in self?.setMode(mode) }
             button.tracksSelection = true; modes.addArrangedSubview(button)
@@ -471,7 +579,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
             let row = stack(vertical:false,spacing:6)
             let active = profile.id == (status.profileID ?? settings.selectedID)
             let select = ActionButton("\(active ? "✓" : String(index+1))  \(String(profile.name.prefix(consoleAppearance == .workspace ? 14 : 22)))",primary:active) { [weak self] in self?.requestProfileSwitch(profile) }
-            select.rowStyle = true; select.tracksSelection = true; select.setAccessibilityLabel(profile.name); select.setContentHuggingPriority(.init(1),for:.horizontal); row.addArrangedSubview(select)
+            select.rowStyle = true; select.tracksSelection = true; select.setAccessibilityLabel(profile.name); select.setContentHuggingPriority(.init(1),for:.horizontal); select.setContentCompressionResistancePriority(.defaultLow,for:.horizontal); row.addArrangedSubview(select)
             let protocolLabel = label("AWG 3.1",size:11,color:Palette.dim); protocolLabel.widthAnchor.constraint(equalToConstant:68).isActive = true; row.addArrangedSubview(protocolLabel)
             let up = ActionButton("↑") { [weak self] in guard let self = self, index > 0, index < self.settings.profiles.count else { return }; self.settings.profiles.swapAt(index,index-1); self.persistAndConfigure() }
             up.isEnabled = index > 0; up.setAccessibilityLabel("Переместить \(profile.name) выше"); up.toolTip = "Переместить выше"; row.addArrangedSubview(up)
@@ -484,7 +592,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
             row.addArrangedSubview(ActionButton("Удалить") { [weak self] in self?.removeProfile(profile) })
             list.addArrangedSubview(row); row.widthAnchor.constraint(equalTo:list.widthAnchor).isActive = true
         }
-        scroll.heightAnchor.constraint(equalToConstant:210).isActive = true; page.addArrangedSubview(scroll)
+        scroll.heightAnchor.constraint(equalToConstant:CGFloat(min(284,max(56,settings.profiles.count*48)))).isActive = true; page.addArrangedSubview(scroll)
         page.addArrangedSubview(label("Новое подключение всегда начинается с основного профиля. Если он не отвечает — пробуем резервные по порядку. На рабочем резерве остаёмся до следующего подключения.",size:11,color:Palette.dim))
     }
     func homePage() {
@@ -493,7 +601,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         homeNetworkLabel = label(homeNetworkDescription(observer.snapshot())); page.addArrangedSubview(homeNetworkLabel!)
         page.addArrangedSubview(ActionButton("Настройки геолокации macOS…") { [weak self] in self?.requestHomePermission() })
         let rows = stack(spacing:6); homeRows = rows; page.addArrangedSubview(rows)
-        let field = NSTextField(string:""); field.font = NSFont.monospacedSystemFont(ofSize:13,weight:.regular); field.textColor = Palette.ink; field.backgroundColor = Palette.panel; field.placeholderString = "Точное имя одной Wi-Fi сети"; field.setAccessibilityLabel("Имя домашней Wi-Fi сети"); field.heightAnchor.constraint(equalToConstant:34).isActive = true; page.addArrangedSubview(field)
+        let field = NSTextField(string:""); field.font = NSFont.monospacedSystemFont(ofSize:13,weight:.regular); field.textColor = Palette.ink; field.backgroundColor = Palette.panel; field.bezelStyle = .roundedBezel; field.placeholderAttributedString = NSAttributedString(string:"Точное имя одной Wi-Fi сети",attributes:[.foregroundColor:Palette.dim,.font:field.font!]); field.setAccessibilityLabel("Имя домашней Wi-Fi сети"); field.heightAnchor.constraint(equalToConstant:30).isActive = true; page.addArrangedSubview(field); homeEntryField = field
         let row = stack(vertical:false,spacing:8)
         row.addArrangedSubview(ActionButton("Добавить имя") { [weak self,weak field] in
             guard let self = self, let field = field else { return }
@@ -508,7 +616,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
             }
             _ = self.addHomeSSID(ssid)
         })
-        page.addArrangedSubview(row)
+        row.addArrangedSubview(flexibleSpace()); page.addArrangedSubview(row)
         homeDraftMessage = label("Добавляй сети по одной. Запятые и пробелы в имени сохраняются буквально.",size:11,color:Palette.dim); page.addArrangedSubview(homeDraftMessage!)
         let save = ActionButton("Сохранить сети",primary:true) { [weak self] in self?.saveHomeSSIDs() }; homeSaveButton = save; page.addArrangedSubview(save)
         refreshHomeRows()
@@ -555,32 +663,41 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         page.addArrangedSubview(label("[ 05 / PREFERENCES ]",size:11,color:Palette.red))
         page.addArrangedSubview(heading("Настройки_"))
         page.addArrangedSubview(label(applicationVersion,size:12,color:Palette.dim))
+        page.addArrangedSubview(label("// ОФОРМЛЕНИЕ",size:11,color:Palette.red))
+        let themeRow = stack(vertical:consoleAppearance == .workspace,spacing:8)
+        for theme in UITheme.allCases {
+            let button = ActionButton(theme.title,primary:uiTheme == theme) { [weak self] in self?.applyTheme(theme) }
+            button.tracksSelection = true; themeRow.addArrangedSubview(button)
+        }
+        if themeRow.orientation == .horizontal { themeRow.addArrangedSubview(flexibleSpace()) }
+        page.addArrangedSubview(themeRow)
+        page.addArrangedSubview(line())
         page.addArrangedSubview(ActionButton("Проверить разрешения и настройку…",primary:true) { [weak self] in self?.auditSetup(force:true); self?.presentSetupIfNeeded(explicit:true) })
         dnsPreferences()
         page.addArrangedSubview(label("ОФОРМЛЕНИЕ ШТОРКИ",size:11,color:Palette.dim))
         let options = stack(vertical:false,spacing:8)
         for style in MenuAppearance.allCases {
-            options.addArrangedSubview(ActionButton(style.title,primary:menuAppearance == style) { [weak self] in
+            let button = ActionButton(style.title,primary:menuAppearance == style) { [weak self] in
                 UserDefaults.standard.set(style.rawValue,forKey:"appearance.menu")
                 self?.buildPage(); self?.refreshOpenMenu()
-            })
+            }; button.tracksSelection = true; options.addArrangedSubview(button)
         }
-        page.addArrangedSubview(options)
+        options.addArrangedSubview(flexibleSpace()); page.addArrangedSubview(options)
         page.addArrangedSubview(label("Оформление меняется сразу. Режим VPN и профили сохраняются.",size:11,color:Palette.dim))
         page.addArrangedSubview(label("ОФОРМЛЕНИЕ ПУЛЬТА",size:11,color:Palette.dim))
         let consoles = stack(vertical:consoleAppearance == .workspace,spacing:8)
         for style in ConsoleAppearance.allCases {
-            consoles.addArrangedSubview(ActionButton(style.title,primary:consoleAppearance == style) { [weak self] in
+            let button = ActionButton(style.title,primary:consoleAppearance == style) { [weak self] in
                 UserDefaults.standard.set(style.rawValue,forKey:"appearance.console"); self?.buildPage()
-            })
+            }; button.tracksSelection = true; consoles.addArrangedSubview(button)
         }
-        page.addArrangedSubview(consoles)
+        if consoles.orientation == .horizontal { consoles.addArrangedSubview(flexibleSpace()) }; page.addArrangedSubview(consoles)
         page.addArrangedSubview(label("ОФОРМЛЕНИЕ МАРШРУТОВ",size:11,color:Palette.dim))
         let routeThemes = stack(vertical:consoleAppearance == .workspace,spacing:8)
         for style in RoutingAppearance.allCases {
-            routeThemes.addArrangedSubview(ActionButton(style.title,primary:routingAppearance == style) { [weak self] in UserDefaults.standard.set(style.rawValue,forKey:"appearance.routing"); self?.buildPage() })
+            let button = ActionButton(style.title,primary:routingAppearance == style) { [weak self] in UserDefaults.standard.set(style.rawValue,forKey:"appearance.routing"); self?.buildPage() }; button.tracksSelection = true; routeThemes.addArrangedSubview(button)
         }
-        page.addArrangedSubview(routeThemes)
+        if routeThemes.orientation == .horizontal { routeThemes.addArrangedSubview(flexibleSpace()) }; page.addArrangedSubview(routeThemes)
         page.addArrangedSubview(line())
         page.addArrangedSubview(label("ОБНОВЛЕНИЯ / GITHUB",size:11,color:Palette.dim))
         page.addArrangedSubview(label("Проверяем раз в час, пока AutoTurn запущен. После сна — при пробуждении. Уведомление приходит только для новой версии.",color:Palette.dim))
@@ -652,7 +769,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         func row(_ title:String,_ height:CGFloat = 34,_ action:@escaping () -> Void) {
             let button = ActionButton(title,action:action); button.menuStyle = true; place(button,height); y += height
         }
-        let brand = label("AUTOTURN_",size:15); paintHeading(brand,"AUTOTURN_"); place(brand,22,20,220)
+        let brand = label("AUTOTURN_",size:15); brand.font = NSFont.systemFont(ofSize:16,weight:.bold); paintHeading(brand,"AUTOTURN_"); place(brand,22,20,220)
         place(label("HL100",size:10,color:Palette.dim),18,268,44); y += 38
         if style == .instrument { rule() }
         let stateTitle:String
@@ -668,7 +785,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         }
         let cardTop = y
         if style == .card {
-            let card = NSView(); fill(card,color:Palette.ink); card.layer?.cornerRadius = 10
+            let card = NSView(); fill(card,color:Palette.ink); card.layer?.cornerRadius = Design.cardRadius
             place(card,110); y += 12
         } else if style == .instrument {
             let accent = NSView(); fill(accent,color:Palette.red); place(accent,83,20,3)
@@ -676,18 +793,19 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         let heroX:CGFloat = style == .instrument ? 35 : style == .card ? 32 : 20
         let heroWidth = width-heroX-32
         let title = label(stateTitle + (style == .instrument ? "_" : ""),size:style == .card ? 26 : 23,color:style == .card ? Palette.bg : Palette.ink)
+        title.font = Design.display(style == .card ? 25 : 23)
         if style == .instrument { paintHeading(title,title.stringValue) }
-        else { title.font = NSFont.systemFont(ofSize:26,weight:.semibold) }
         place(title,32,heroX,heroWidth); y += 38
         let network = label(networkDescription(),size:11,color:style == .card ? Palette.panel : Palette.dim)
         network.maximumNumberOfLines = 1; network.lineBreakMode = .byTruncatingTail
         place(network,18,heroX,heroWidth); y += 24
         let detail = label(menuConnectionDescription(),size:11,color:style == .card ? Palette.panel : displayPhase == .connected ? Palette.green : Palette.dim)
         place(detail,18,heroX,heroWidth); y = max(y+34,cardTop+(style == .card ? 124 : 0))
+        let segmentGap:CGFloat = 5, segmentWidth = (inner-2*segmentGap)/3
         for (index,mode) in [Mode.auto,.on,.off].enumerated() {
             let button = ActionButton(["Авто","Вкл.","Выкл."][index],primary:settings.mode == mode) { [weak self] in self?.setMode(mode) }
-            button.cornerRadius = style == .instrument ? 2 : 6; button.creamPrimary = style != .instrument; button.tracksSelection = true
-            place(button,34,inset+CGFloat(index)*inner/3,inner/3)
+            button.cornerRadius = 8; button.creamPrimary = false; button.tracksSelection = true
+            place(button,34,inset+CGFloat(index)*(segmentWidth+segmentGap),segmentWidth)
         }
         y += 52
         if style == .instrument {
@@ -706,14 +824,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
             let button = ActionButton(profile.name,primary:selected) { [weak self] in self?.requestProfileSwitch(profile) }
             button.rowStyle = true; button.profileSubtitle = profile.id == settings.primaryProfileID ? "Основной · AmneziaWG" : "AmneziaWG"; button.profileMark = selected ? "✓" : String(format:"%02d",index+1)
             button.profileState = selected ? selectedProfileState() : "резерв"
-            button.toolTip = profile.name; button.setAccessibilityLabel(profile.name); button.tracksSelection = true; place(button,50); y += 50
+            button.toolTip = profile.name; button.setAccessibilityLabel(profile.name); button.tracksSelection = true; place(button,50); y += 56
         }
         if settings.profiles.isEmpty { row("+ Добавить профиль…") { [weak self] in self?.importProfile() } }
         else if style == .card || settings.profiles.count > 3 { row("Все профили…") { [weak self] in self?.tab = "Профили"; self?.openWindow() } }
         y += 12
         row("Восстановить обычный интернет") { [weak self] in self?.emergencyRestore() }
         let check = ActionButton(checkingConnection ? "Проверяем HTTPS…" : "Проверить связь",primary:style == .calm) { [weak self] in self?.command("check") }
-        check.cornerRadius = style == .instrument ? 2 : 7; check.isEnabled = serviceAvailable && !checkingConnection; place(check,36,20,246)
+        check.cornerRadius = Design.radius; check.isEnabled = serviceAvailable && !checkingConnection; place(check,36,20,246)
         let next = ActionButton("→") { [weak self] in self?.command("next") }; next.toolTip = "Следующий профиль"; next.setAccessibilityLabel("Следующий профиль"); next.isEnabled = serviceAvailable && settings.profiles.count > 1; next.cornerRadius = check.cornerRadius; place(next,36,274,38); y += 50
         if needsLocationPermission() { row("Разрешить определение Wi-Fi…") { [weak self] in self?.observer.requestPermission() } }
         if let release = updater.candidate {
@@ -730,7 +848,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         view.frame.size.height = y; return view
     }
     func menuRevision() -> String {
-        ([settings.mode.rawValue,settings.routing.mode.rawValue,displayPhase.rawValue,switchingProfileName ?? "",connectionDescription(),networkDescription(),status.profileID ?? "",settings.selectedID ?? "",settings.primaryProfileID ?? "",directAccessDescription(),verificationDescription(),menuConnectionDescription(),String(serviceAvailable),String(checkingConnection),String(updater.candidate?.build ?? 0),menuAppearance.rawValue] + settings.profiles.map { $0.id + $0.name }).joined(separator:"\u{1f}")
+        ([settings.mode.rawValue,settings.routing.mode.rawValue,displayPhase.rawValue,switchingProfileName ?? "",connectionDescription(),networkDescription(),status.profileID ?? "",settings.selectedID ?? "",settings.primaryProfileID ?? "",directAccessDescription(),verificationDescription(),menuConnectionDescription(),String(serviceAvailable),String(checkingConnection),String(updater.candidate?.build ?? 0),menuAppearance.rawValue,uiTheme.rawValue,String(Palette.isLight)] + settings.profiles.map { $0.id + $0.name }).joined(separator:"\u{1f}")
     }
     func refreshOpenMenu() {
         guard popover.isShown, renderedMenuRevision != menuRevision() else { return }
@@ -852,6 +970,19 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         return serviceAvailable && displayPhase != .error ? "проверка" : "выбран"
     }
     func selectedProfile() -> Profile? { settings.profiles.first { $0.id == settings.selectedID } ?? settings.profiles.first }
+    func signalDescription() -> String {
+        switch displayPhase {
+        case .connected:return "■ ПРОВЕРЕНО"
+        case .home:return "■ ДОМА"
+        case .off:return "■ ВЫКЛЮЧЕНО"
+        case .setup:return "■ НАСТРОЙКА"
+        case .connecting:return "■ ПОДКЛЮЧЕНИЕ"
+        case .recovering:return "■ ВОССТАНОВЛЕНИЕ"
+        case .waiting:return "■ ОЖИДАНИЕ"
+        case .error:return "■ ВНИМАНИЕ"
+        }
+    }
+    func signalColor() -> NSColor { displayPhase == .connected ? Palette.green : [.connecting,.recovering,.error].contains(displayPhase) ? Palette.red : Palette.dim }
     func updateStatus() {
         if !preview { observer.setAutomationActive(settingsReadError == nil && settings.mode == .auto && !settings.homeSSIDs.isEmpty && !settings.profiles.isEmpty) }
         updateEvents()
@@ -859,12 +990,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         guard renderedStatusRevision != revision else { return }
         renderedStatusRevision = revision
         if let title = connectionTitle { paintHeading(title,titleForStatus()); if consoleAppearance == .contrast { title.textColor = Palette.bg; title.attributedStringValue = NSAttributedString(string:titleForStatus(),attributes:[.font:title.font!,.foregroundColor:Palette.bg]) } }; connectionMessage?.stringValue = connectionDescription(); connectionNetwork?.stringValue = networkDescription(); connectionProfile?.stringValue = profileDescription(); connectionGuard?.stringValue = directAccessDescription(); connectionCheckField?.stringValue = verificationDescription(); connectionGuard?.textColor = guardColor()
+        connectionSignal?.phase = displayPhase; connectionSignalLabel?.stringValue = signalDescription(); connectionSignalLabel?.textColor = signalColor()
         for (profile,button) in consoleProfileButtons {
             button.primary = profile.id == (status.profileID ?? settings.selectedID)
             button.profileState = button.primary ? selectedProfileState() : "резерв"
             button.needsDisplay = true
         }
-        consoleEventsField?.stringValue = status.events.suffix(2).joined(separator:"\n")
+        consoleEventsField?.stringValue = status.events.isEmpty ? "Пока нет событий" : status.events.suffix(2).joined(separator:"\n")
         let modeName = settings.mode == .auto ? "АВТО" : settings.mode == .on ? "ВРУЧНУЮ" : "ВЫКЛЮЧЕНО"
         let phaseNames: [Phase:String] = [.setup:"НАСТРОЙКА",.home:"ДОМА",.connecting:"ПОДКЛЮЧЕНИЕ",.connected:"ПРОВЕРЕНО",.waiting:"ОЖИДАНИЕ",.recovering:"РЕЗЕРВ",.off:"ПАУЗА",.error:"ОШИБКА"]
         footer?.stringValue = "\(modeName) / \(phaseNames[displayPhase] ?? "")"
@@ -1491,7 +1623,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         }
         updater.candidate = nil
         tab = "Домашняя сеть"; buildPage(); window.contentView?.layoutSubtreeIfNeeded()
-        let homeField = page.arrangedSubviews.compactMap { $0 as? NSTextField }.first { $0.placeholderString != nil }!
+        let homeField = page.arrangedSubviews.compactMap { $0 as? NSTextField }.first { $0.placeholderString != nil || $0.placeholderAttributedString != nil }!
         let existingHomes = ["ExistingHome", " Дом ", "Дом,5G"]
         homeDraft = TrustedSSIDList(existingHomes); refreshHomeRows()
         require(homeDraft?.names == existingHomes,"Existing home networks were re-parsed or rewritten")
@@ -1631,6 +1763,28 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
         setupTestActionRunner = { _ in require(false,"Already-granted startup prompted unnecessarily") }
         auditSetup()
         setupTestReadiness = nil; setupTestActionRunner = nil; setupTestCanRequestLocation = false; setup.automation = SetupAutomation(); busy = false
+        // Appearance-only switching preserves the live model and the native
+        // window controls; test both palettes, system choice, and min width.
+        let savedTheme = uiTheme, savedMode = settings.mode, savedProfiles = settings.profiles.map(\.id)
+        testConsoleAppearance = .console; tab = "Домашняя сеть"; buildPage()
+        homeEntryField?.stringValue = "Несохранённое имя , 5G"
+        for theme in UITheme.allCases {
+            window.setContentSize(NSSize(width:700,height:700)); applyTheme(theme,save:false)
+            window.contentView?.layoutSubtreeIfNeeded()
+            require(uiTheme == theme && Palette.isLight == Palette.resolve(theme),"Theme palette did not change")
+            require(settings.mode == savedMode && settings.profiles.map(\.id) == savedProfiles,"Appearance changed VPN model")
+            require(homeEntryField?.stringValue == "Несохранённое имя , 5G","Theme discarded pending SSID input")
+            guard let surface = window.contentView as? ConsoleSurface else { require(false,"Console surface missing"); return }
+            require(window.titlebarAppearsTransparent && window.styleMask.contains(.fullSizeContentView),"Titlebar appearance detached from console")
+            require(surface.header.frame.minY >= surface.titlebarInset-1,"Header overlaps native titlebar")
+            for kind in [NSWindow.ButtonType.closeButton,.miniaturizeButton,.zoomButton] {
+                guard let control = window.standardWindowButton(kind) else { require(false,"Missing native window control"); continue }
+                let frame = surface.convert(control.convert(control.bounds,to:nil),from:nil)
+                require(!control.isHidden && frame.maxY <= surface.header.frame.minY+1,"Native traffic lights overlap content")
+            }
+        }
+        applyTheme(savedTheme,save:false); tab = "Соединение"; buildPage()
+        print("Appearance checks passed: dark/light/system switching, unsaved SSID and VPN model preserved, native traffic lights outside content at 700 pt.")
         print("Native startup workflow passed: Off/Auto/On, old or missing service, manual mode without location, optional Wi-Fi skip, delayed installer and already-granted setup. OS side effects replaced; no installed-service changes.")
         print("UX regressions passed: exact SSIDs, applied routing status and IPC loss, accessible profile/mode controls, live Events and scroll position.")
         let start = CFAbsoluteTimeGetCurrent()
@@ -1659,9 +1813,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUse
             settings.routing.rules.append(RoutingRule(name:"Мой сервер",domains:["panel.hl100.ru"],destination:.direct)); routingSelectedID = settings.routing.rules.first?.id
         }
         if let i = CommandLine.arguments.firstIndex(of:"--preview-menu-style"), i+1 < CommandLine.arguments.count { testMenuAppearance = MenuAppearance(rawValue:CommandLine.arguments[i+1]) }
-        buildPage(); updateStatus(); window.setContentSize(NSSize(width:760,height:700)); window.contentView?.layoutSubtreeIfNeeded()
+        let args = CommandLine.arguments
+        let previewWidth = args.firstIndex(of:"--preview-width").flatMap { $0+1 < args.count ? Double(args[$0+1]) : nil } ?? 760
+        window.setContentSize(NSSize(width:max(700,min(previewWidth,1400)),height:700)); window.contentView?.layoutSubtreeIfNeeded()
+        buildPage(); updateStatus(); window.contentView?.layoutSubtreeIfNeeded()
         guard let i = CommandLine.arguments.firstIndex(of:"--render-preview"), i+1 < CommandLine.arguments.count, let windowView = window.contentView else { NSApp.terminate(nil); return }
-        let view = CommandLine.arguments.contains("--preview-menu") ? menuView() : windowView
+        let view = CommandLine.arguments.contains("--preview-menu") ? menuView() : CommandLine.arguments.contains("--preview-window-frame") ? windowView.superview ?? windowView : windowView
+        view.layoutSubtreeIfNeeded()
         guard let bitmap = view.bitmapImageRepForCachingDisplay(in:view.bounds) else { NSApp.terminate(nil); return }
         view.cacheDisplay(in:view.bounds,to:bitmap); if let data = bitmap.representation(using:.png,properties:[:]) { try? data.write(to:URL(fileURLWithPath:CommandLine.arguments[i+1])) }
         print("Native AppKit preview rendered \(view.bounds); no Keychain, helper or network changes performed")

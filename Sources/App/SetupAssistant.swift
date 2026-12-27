@@ -166,7 +166,7 @@ extension Controller {
         if setup.window == nil {
             let panel = NSWindow(contentRect:NSRect(x:0,y:0,width:580,height:620),styleMask:[.titled,.closable],backing:.buffered,defer:false)
             panel.title = "AutoTurn / Разрешения и настройка"; panel.isReleasedWhenClosed = false
-            panel.appearance = NSAppearance(named:.darkAqua); panel.backgroundColor = Palette.bg; panel.center(); panel.delegate = self
+            panel.appearance = Palette.appearance; panel.titlebarAppearsTransparent = true; panel.backgroundColor = Palette.bg; panel.center(); panel.delegate = self
             setup.window = panel
         }
         let revision = state.signature + "\(setup.loadingKeychain)"
